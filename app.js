@@ -1,5 +1,6 @@
 import { Detector } from './detector.js';
-import { translate, findVoiceModel, speech } from './gemini.js';
+import { translate, findModels, DEFAULT_MODELS } from './gemini.js';
+import { voice, loadVoice, prepare } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -7,7 +8,8 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode: key lasts until the app closes */ } },
 };
 
-let key = store.get('key'), voiceModel = store.get('voiceModel');
+let key = store.get('key'), models = store.get('models').split(',').filter(Boolean);
+if (!models.length) models = DEFAULT_MODELS;
 let state = 'starting', ctx, stream, source, detector, ahead, current, wake, opening = false;
 let deviceVoice = false; // phones only allow their built-in voice after a tap
 
@@ -18,10 +20,16 @@ const STATUS = {
 function show(next, status, hint = '') {
   state = document.body.dataset.state = next;
   $('status').textContent = status ?? STATUS[next];
-  $('hint').textContent = hint;
+  $('hint').textContent = hint || (next === 'listening' ? voiceNote() : '');
   $('orb').style.setProperty('--level', 1);
   document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.body).getPropertyValue('--bg').trim();
 }
+
+function voiceNote() {
+  if (voice.state === 'downloading') return voice.progress ? `Getting the voice, one time only: ${voice.progress}%` : '';
+  return voice.state === 'failed' ? 'The voice could not load. Using the phone’s voice.' : '';
+}
+voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hint').textContent = voiceNote(); };
 
 function listen(status, hint) {
   detector?.reset();
@@ -79,9 +87,13 @@ function close() {
 // ---------- One turn: hear, translate, speak ----------
 function begin(samples) {
   const ctrl = new AbortController();
-  const result = translate(key, samples, ctx.sampleRate, ctrl.signal);
-  result.catch(() => {}); // handled in turn(), or irrelevant once cancelled
-  return { ctrl, result };
+  const t = { ctrl, result: translate(key, models, samples, ctx.sampleRate, ctrl.signal) };
+  t.result.then(r => { // start making the speech while still waiting out the silence
+    if (ctrl.signal.aborted || voice.state !== 'ready' || !r.translation || r.language === 'none') return;
+    t.speech = prepare(r.spoken || r.translation, r.language === 'en' ? 'es' : 'en');
+    ctrl.signal.addEventListener('abort', t.speech.stop);
+  }, () => {}); // errors are handled in turn(), or irrelevant once cancelled
+  return t;
 }
 function cancelAhead() { ahead?.ctrl.abort(); ahead = null; }
 
@@ -93,12 +105,13 @@ const handlers = {
   end(samples) { const t = ahead || begin(samples); ahead = null; turn(t); },
 };
 
-async function turn({ ctrl, result }) {
+async function turn(t) {
+  const { ctrl, result } = t;
   current = ctrl;
   show('thinking');
   let status, hint;
   try {
-    const { language, transcript, translation } = await result;
+    const { language, transcript, translation, spoken: words } = await result;
     if (ctrl.signal.aborted) return;
     if ((language === 'en' || language === 'es') && translation) {
       const to = language === 'en' ? 'es' : 'en';
@@ -107,7 +120,7 @@ async function turn({ ctrl, result }) {
       $('translation').textContent = translation;
       $('heard').textContent = transcript;
       show('speaking', to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
-      const spoken = await say(translation, to, ctrl.signal);
+      const spoken = await say(t, words || translation, to, ctrl.signal);
       if (!spoken) hint = 'Tap the screen once to turn on the voice.';
     } else { status = "Didn't catch that · No entendí"; }
   } catch (e) {
@@ -122,12 +135,15 @@ async function turn({ ctrl, result }) {
 }
 
 // ---------- Voice ----------
-async function say(text, lang, signal) {
-  // The phone's own voice is instant and has no quota, so it goes first once allowed.
-  if (deviceVoice && await sayOnDevice(text, lang, signal)) return true;
+async function say(t, text, lang, signal) {
+  // Saved on the phone and just starting up: worth a short wait to keep one voice.
+  if (voice.state === 'building') await Promise.race([voice.ready, new Promise(r => setTimeout(r, 15000))]);
   if (signal.aborted) return true;
-  if (await sayOnline(text, lang, signal)) return true;
-  return signal.aborted || sayOnDevice(text, lang, signal);
+  if (voice.state === 'ready') {
+    t.speech ||= prepare(text, lang);
+    if (await t.speech.play(ctx, signal) || signal.aborted) return true;
+  }
+  return sayOnDevice(text, lang, signal); // only until the real voice has downloaded
 }
 
 function sayOnDevice(text, lang, signal) {
@@ -138,7 +154,11 @@ function sayOnDevice(text, lang, signal) {
     if (synth.getVoices().length && !voices.length) return resolve(false);
     const want = lang === 'es' ? ['es-MX', 'es-US'] : ['en-US'];
     const u = new SpeechSynthesisUtterance(text);
-    u.voice = voices.find(v => want.includes(v.lang.replace('_', '-'))) || voices[0] || null;
+    // Best-sounding female voice that the phone has.
+    const score = v => (/premium|enhanced|natural|google/i.test(v.name) ? 4 : 0)
+      + (/paulina|m[oó]nica|marisol|ang[eé]lica|samantha|ava|allison|zoe|female/i.test(v.name) ? 2 : 0)
+      + (want.includes(v.lang.replace('_', '-')) ? 3 : 0);
+    u.voice = voices.sort((a, b) => score(b) - score(a))[0] || null;
     u.lang = u.voice?.lang || want[0];
     let started = false;
     const done = ok => { clearTimeout(notStarted); clearTimeout(stuck); resolve(ok); };
@@ -151,33 +171,6 @@ function sayOnDevice(text, lang, signal) {
     say.utterance = u; // keep a reference: some browsers drop onend otherwise
     synth.speak(u);
   });
-}
-
-async function sayOnline(text, lang, signal) {
-  if (!voiceModel) return false;
-  const inner = new AbortController(), playing = new Set();
-  const stop = () => { inner.abort(); playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }); };
-  signal.addEventListener('abort', stop);
-  const slow = setTimeout(() => inner.abort(), 10000);
-  let at = 0, ended = Promise.resolve();
-  try {
-    await speech(key, voiceModel, text, lang, inner.signal, (samples, rate) => {
-      if (signal.aborted || !samples.length) return;
-      clearTimeout(slow);
-      const buf = ctx.createBuffer(1, samples.length, rate);
-      buf.copyToChannel(samples, 0);
-      const s = ctx.createBufferSource();
-      s.buffer = buf; s.connect(ctx.destination);
-      at = Math.max(at, ctx.currentTime + 0.05);
-      s.start(at); at += buf.duration;
-      playing.add(s);
-      ended = new Promise(r => { s.onended = r; });
-    });
-  } catch { /* fall through: anything already queued still plays */ }
-  clearTimeout(slow);
-  if (!playing.size) return false;
-  await Promise.race([ended, new Promise(r => setTimeout(r, Math.max(0, at - ctx.currentTime) * 1000 + 1000))]);
-  return true;
 }
 
 // ---------- Taps ----------
@@ -210,8 +203,8 @@ $('setup').onsubmit = async e => {
   const next = $('key').value.trim() || key, button = e.target.querySelector('button');
   button.disabled = true; $('keyerr').textContent = 'Checking…';
   try {
-    voiceModel = await findVoiceModel(next);
-    key = next; store.set('key', key); store.set('voiceModel', voiceModel);
+    models = await findModels(next);
+    key = next; store.set('key', key); store.set('models', models.join());
     $('key').value = '';
     $('setup').hidden = true; $('app').hidden = $('keybtn').hidden = false;
     open();
@@ -222,4 +215,19 @@ $('setup').onsubmit = async e => {
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 open();
-if (key) findVoiceModel(key).then(m => { voiceModel = m; store.set('voiceModel', m); }, () => {});
+if (key) findModels(key).then(m => { models = m; store.set('models', m.join()); }, () => {});
+
+// If starting the voice ever crashes this phone, don't get stuck crashing: after
+// two failed starts in a row, use the phone's voice instead.
+const crashes = +store.get('voiceStarts') || 0;
+if (crashes < 2) {
+  const update = voice.onchange;
+  voice.onchange = () => {
+    if (voice.state === 'building') store.set('voiceStarts', crashes + 1);
+    if (voice.state === 'ready' || voice.state === 'failed') store.set('voiceStarts', 0);
+    update();
+  };
+  addEventListener('pagehide', () => { if (voice.state === 'building') store.set('voiceStarts', crashes); });
+  navigator.storage?.persist?.().catch(() => {});
+  loadVoice();
+} else voice.state = 'failed';
