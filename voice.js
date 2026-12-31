@@ -130,7 +130,7 @@ export function output(ctx) {
 // null to skip it, or undefined at the end. Resolves true if anything was heard.
 export async function playAll(next, ctx, signal, onstart = () => {}) {
   const playing = new Set();
-  let at = 0, pause = 0, begun = false;
+  let at = 0, pause = 0, begun = false, told = -1; // onstart(n) is called as job n is first heard
   output(ctx);
   signal.addEventListener('abort', () => playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }));
   for (let n = 0; !signal.aborted; n++) {
@@ -158,7 +158,8 @@ export async function playAll(next, ctx, signal, onstart = () => {}) {
         }
         i++;
         pause = clause ? 0.06 : PAUSE; // only a breath in the middle of a sentence
-        if (!begun) { begun = true; setTimeout(onstart, Math.max(0, at - ctx.currentTime) * 1000); }
+        begun = true;
+        if (told !== n) { told = n; setTimeout(onstart, Math.max(0, at - ctx.currentTime) * 1000, n); }
         const buf = ctx.createBuffer(1, samples.length, rate), s = ctx.createBufferSource(), gain = ctx.createGain();
         buf.copyToChannel(samples, 0);
         s.buffer = buf; s.connect(gain).connect(voice.out);
