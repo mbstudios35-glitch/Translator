@@ -8,8 +8,8 @@ ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardw
 ort.env.wasm.wasmPaths = new URL('voice/', import.meta.url).href;
 
 const CACHE = 'habla-voice-2'; // change when the voice files change
-const FILES = ['duration_predictor.int8.onnx', 'text_encoder.int8.onnx', 'vector_estimator.int8.onnx', 'vocoder.int8.onnx', 'voice.bin', 'unicode_indexer.bin'];
-const TOTAL = 145250920; // bytes, for the progress figure
+const FILES = ['duration_predictor.int8.onnx', 'text_encoder.int8.onnx', 'vector_estimator.int8.onnx', 'vocoder-clean.onnx', 'voice.bin', 'unicode_indexer.bin'];
+const TOTAL = 145219609; // bytes, for the progress figure
 const RATE = 44100, CHUNK = 512 * 6, CHANNELS = 24 * 6;
 let engine;
 
@@ -39,10 +39,16 @@ async function load(voice) {
   let got = 0;
   for (const name of FILES) await file(name, n => { got += n; postMessage({ progress: Math.min(100, Math.floor(got / TOTAL * 100)) }); });
   postMessage({ building: true });
+  // Clear out files that an earlier version stored.
+  const cache = await caches.open(CACHE).catch(() => null);
+  for (const r of await cache?.keys() || []) if (!FILES.some(f => r.url.endsWith('/' + f))) await cache.delete(r);
   const count = () => {};
   const sessions = [];
   for (const name of FILES.slice(0, 4)) { // one at a time keeps peak memory low
-    sessions.push(await ort.InferenceSession.create(await file(name, count), { executionProviders: ['wasm'] }));
+    const options = { executionProviders: ['wasm'] };
+    // Unpack this one's weights once at start-up instead of on every phrase.
+    if (name.startsWith('vocoder')) options.extra = { session: { disable_quant_qdq: '1' } };
+    sessions.push(await ort.InferenceSession.create(await file(name, count), options));
   }
   // voice.bin: six int64 sizes, then every voice's text style, then every voice's timing style.
   const bin = (await file('voice.bin', count)).buffer;

@@ -51,9 +51,14 @@ export function prepare(text, lang) {
         const { samples, rate } = chunks[i++];
         const buf = ctx.createBuffer(1, samples.length, rate), s = ctx.createBufferSource(), gain = ctx.createGain();
         buf.copyToChannel(samples, 0);
-        gain.gain.value = Math.min(4, 0.9 / samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0.01)); // even loudness
+        const level = Math.min(3, 0.85 / samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0.01)); // even loudness
         s.buffer = buf; s.connect(gain).connect(ctx.destination);
         at = Math.max(at + 0.12, ctx.currentTime + 0.05);
+        // Short fades, so phrases never start or stop with a click.
+        gain.gain.setValueAtTime(0, at);
+        gain.gain.linearRampToValueAtTime(level, at + 0.01);
+        gain.gain.setValueAtTime(level, at + Math.max(0.01, buf.duration - 0.02));
+        gain.gain.linearRampToValueAtTime(0, at + buf.duration);
         s.start(at); at += buf.duration;
         playing.add(s);
       } else if (finished) break;
