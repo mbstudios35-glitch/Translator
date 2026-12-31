@@ -7,9 +7,9 @@ import * as ort from './voice/ort.wasm.min.mjs';
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 ort.env.wasm.wasmPaths = new URL('voice/', import.meta.url).href;
 
-const CACHE = 'habla-voice-1'; // change when the voice files change
+const CACHE = 'habla-voice-2'; // change when the voice files change
 const FILES = ['duration_predictor.int8.onnx', 'text_encoder.int8.onnx', 'vector_estimator.int8.onnx', 'vocoder.int8.onnx', 'voice.bin', 'unicode_indexer.bin'];
-const TOTAL = 145287515; // bytes, for the progress figure
+const TOTAL = 145250920; // bytes, for the progress figure
 const RATE = 44100, CHUNK = 512 * 6, CHANNELS = 24 * 6;
 let engine;
 
@@ -18,7 +18,7 @@ async function file(name, onBytes) {
   const cache = await caches.open(CACHE).catch(() => null);
   const hit = await cache?.match(url);
   if (hit) { const b = new Uint8Array(await hit.arrayBuffer()); onBytes(b.length); return b; }
-  const res = await fetch(url);
+  const res = await fetch(url, { cache: 'no-cache' });
   if (!res.ok) throw new Error(`${name}: ${res.status}`);
   const parts = [], reader = res.body.getReader();
   let size = 0;
@@ -94,6 +94,9 @@ function pieces(text) {
   for (const s of text.match(/[^.!?]+[.!?]*["')]*\s*|[.!?]+/g) || [text]) {
     if (out.length && (out.at(-1).length < 25 || s.trim().length < 8)) out[out.length - 1] += s; else out.push(s);
   }
+  // A long opening sentence is cut at its first comma, so sound starts sooner.
+  const cut = out[0]?.length > 30 && out[0].slice(8).search(/[,;:] /);
+  if (typeof cut === 'number' && cut >= 0) out.splice(0, 1, out[0].slice(0, cut + 9), out[0].slice(cut + 9));
   return out.map(s => s.trim()).filter(Boolean);
 }
 
@@ -102,7 +105,7 @@ onmessage = ({ data: m }) => {
   if (m.stop) { latest = m.stop; return; }
   queue = queue.then(async () => {
     try {
-      if (m.load) { await load(m.voice); postMessage({ ready: true }); return; }
+      if (m.load) { await load(m.voice); await synth('Hola.', 'es', 1, 1); postMessage({ ready: true }); return; }
       for (const piece of pieces(m.text)) {
         if (m.id <= latest) break;
         const samples = await synth(piece, m.lang, m.steps, m.speed, m.id);

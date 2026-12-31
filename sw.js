@@ -1,5 +1,5 @@
 // Opens instantly from cache, then refreshes the cache for next time.
-const CACHE = 'habla-2';
+const CACHE = 'habla-3';
 const FILES = ['./', 'style.css', 'app.js', 'detector.js', 'gemini.js', 'voice.js', 'voice-worker.js', 'mic-worklet.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'voice/ort.wasm.min.mjs', 'voice/ort-wasm-simd-threaded.mjs', 'voice/ort-wasm-simd-threaded.wasm'];
 const IPHONE = /iPhone|iPad|Macintosh.*Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent);
@@ -9,8 +9,11 @@ self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
 });
 self.addEventListener('activate', e => e.waitUntil((async () => {
-  for (const name of await caches.keys()) if (name !== CACHE && !name.startsWith('habla-voice')) await caches.delete(name);
+  const old = (await caches.keys()).filter(n => n !== CACHE && n !== 'habla-voice-2');
+  for (const name of old) await caches.delete(name);
   await self.clients.claim();
+  // Anyone with the previous version open moves to this one by itself.
+  if (old.length) for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url).catch(() => {});
 })()));
 
 // These headers let the voice use several processor cores, which matters on Android.

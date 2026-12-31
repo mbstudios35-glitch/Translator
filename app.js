@@ -32,7 +32,7 @@ function voiceNote() {
 voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hint').textContent = voiceNote(); };
 
 function listen(status, hint) {
-  detector?.reset();
+  detector?.release();
   show('listening', status, hint);
 }
 
@@ -60,8 +60,9 @@ async function open() {
     detector = new Detector(ctx.sampleRate, handlers);
     const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 });
     node.port.onmessage = ({ data }) => {
-      if (state !== 'listening') return;
-      const rms = detector.push(data);
+      if (!['listening', 'thinking', 'speaking'].includes(state)) return;
+      const rms = detector.push(data, state === 'speaking' ? guard() : 0);
+      if (state === 'speaking') loudest = Math.max(loudest, rms);
       if (state === 'listening') $('orb').style.setProperty('--level', 1 + Math.min(0.7, rms * 6));
     };
     source = ctx.createMediaStreamSource(stream);
@@ -95,14 +96,32 @@ function begin(samples) {
   }, () => {}); // errors are handled in turn(), or irrelevant once cancelled
   return t;
 }
+
+// The mic stays on while the app talks, so it can tell when someone keeps going.
+// To avoid hearing itself, it learns how loud its own voice comes back in.
+let echo = 0.03, loudest = 0, replaying = false, last = null;
+const guard = () => replaying ? Infinity : Math.max(0.04, echo * 1.8);
+const words = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean);
+function heardItself(transcript) {
+  if (!last) return false;
+  const own = new Set(words(last.text)), got = words(transcript);
+  return got.length > 0 && got.filter(w => own.has(w)).length / got.length > 0.7;
+}
+
 function cancelAhead() { ahead?.ctrl.abort(); ahead = null; }
 
+let continuing = false;
 const handlers = {
-  start() { $('translation').textContent = $('heard').textContent = ''; $('hint').textContent = ''; $('status').textContent = STATUS.listening; },
+  start(continued) {
+    // Still talking: go quiet, drop that translation, and wait for them to finish.
+    if (continued && current) { const c = current; current = null; c.abort(); show('listening'); }
+    continuing = continued;
+    $('translation').textContent = $('heard').textContent = ''; $('hint').textContent = ''; $('status').textContent = STATUS.listening;
+  },
   pause(samples) { ahead = begin(samples); }, // head start; dropped if they keep talking
   resume: cancelAhead,
   cancel: cancelAhead,
-  end(samples) { const t = ahead || begin(samples); ahead = null; turn(t); },
+  end(samples) { const t = ahead || begin(samples); ahead = null; t.continued = continuing; continuing = false; turn(t); },
 };
 
 async function turn(t) {
@@ -111,16 +130,26 @@ async function turn(t) {
   show('thinking');
   let status, hint;
   try {
-    const { language, transcript, translation, spoken: words } = await result;
+    const { language, transcript, translation, spoken: said } = await result;
     if (ctrl.signal.aborted) return;
-    if ((language === 'en' || language === 'es') && translation) {
+    if (t.continued && last && language === last.to && heardItself(transcript)) {
+      // It was only the app's own voice: be less sensitive and say it again in full.
+      echo = Math.max(echo * 1.5, loudest); replaying = true;
+      $('translation').textContent = last.translation; $('heard').textContent = last.heard;
+      show('speaking', last.to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
+      t.speech?.stop(); t.speech = null;
+      await say(t, last.text, last.to, ctrl.signal);
+    } else if ((language === 'en' || language === 'es') && translation) {
       const to = language === 'en' ? 'es' : 'en';
       document.body.dataset.to = $('translation').lang = to;
       $('heard').lang = language;
       $('translation').textContent = translation;
       $('heard').textContent = transcript;
       show('speaking', to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
-      const spoken = await say(t, words || translation, to, ctrl.signal);
+      last = { text: said || translation, to, translation, heard: transcript };
+      loudest = 0;
+      const spoken = await say(t, last.text, to, ctrl.signal);
+      if (spoken && !ctrl.signal.aborted) echo = Math.max(0.02, (echo + loudest) / 2);
       if (!spoken) hint = 'Tap the screen once to turn on the voice.';
     } else { status = "Didn't catch that · No entendí"; }
   } catch (e) {
@@ -129,6 +158,7 @@ async function turn(t) {
     status = e.status === 429 ? 'Google’s usage limit was reached' : navigator.onLine ? 'Translation failed' : 'No internet connection';
     hint = e.status === 429 ? 'Wait a minute, then speak again.' : 'Please say it again.';
   }
+  replaying = false;
   if (current !== ctrl) return;
   current = null;
   listen(status, hint);
@@ -213,7 +243,11 @@ $('setup').onsubmit = async e => {
   } finally { button.disabled = false; }
 };
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  const worker = navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  worker.catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) worker.then(w => w.update()).catch(() => {}); });
+}
 open();
 if (key) findModels(key).then(m => { models = m; store.set('models', m.join()); }, () => {});
 
