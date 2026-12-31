@@ -20,6 +20,7 @@ export const voice = { state: 'off', progress: 0, id: 2, out: null, onchange() {
 let cost = 1; // seconds of work per second of speech, at 5 steps; measured on this phone
 // More steps sound better but take longer. Under 5, words start to slur.
 const steps = first => first ? 5 : cost < 0.45 ? 8 : cost < 0.65 ? 6 : 5;
+export const voiceCost = () => cost;
 let worker, nextId = 1, settle;
 const jobs = new Map();
 

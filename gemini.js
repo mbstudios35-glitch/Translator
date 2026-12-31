@@ -110,7 +110,7 @@ async function ask(model, key, body, signal, onPartial) {
     const language = text.match(/"language"\s*:\s*"(en|es)"/)?.[1], so = text.match(/"translation"\s*:\s*"((?:[^"\\]|\\.)*)/)?.[1];
     if (language && so) { try { onPartial(language, JSON.parse(`"${so}"`)); } catch { /* cut mid-character: wait for more */ } }
   }
-  return text ? JSON.parse(text) : { language: 'none' };
+  return { model, ...(text ? JSON.parse(text) : { language: 'none' }) };
 }
 
 // Models to translate with, in order; also proves that the key works.

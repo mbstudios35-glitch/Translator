@@ -1,6 +1,6 @@
-import { Detector } from './detector.js';
+import { Detector, SILENCE_MS } from './detector.js';
 import { translate, warm, findModels, DEFAULT_MODELS } from './gemini.js';
-import { voice, VOICES, loadVoice, prepare, playAll, sentences } from './voice.js';
+import { voice, VOICES, loadVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -95,6 +95,7 @@ let segs = [], ahead = null, current = null;
 function begin(samples, before) {
   const ctrl = new AbortController(), { signal } = ctrl;
   const seg = { samples, seconds: samples.length / ctx.sampleRate, speech: null, data: null, drop() { ctrl.abort(); seg.speech?.stop(); } };
+  const asked = performance.now();
   let said = '';
   const speak = (language, text) => {
     if (signal.aborted || voice.state !== 'ready') return;
@@ -116,6 +117,7 @@ function begin(samples, before) {
     if (signal.aborted || e.badKey) throw e;
     return new Promise(r => setTimeout(r, 400)).then(ask); // one more try, so no part goes missing
   }).then(r => {
+    seg.google = performance.now() - asked; seg.model = r.model;
     if (!r.translation || (r.language !== 'en' && r.language !== 'es')) { seg.speech?.stop(); seg.speech = null; return null; }
     const text = (r.spoken || r.translation).trim();
     if (said && !text.startsWith(said)) { seg.speech?.stop(); seg.speech = null; said = ''; }
@@ -188,9 +190,15 @@ function showWords(data) {
   if (state !== 'speaking') show('speaking', data.to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
 }
 
+// Shown on the Voice screen, to tell which part is slow on a given phone.
+function timing(total, list) {
+  const s = ms => (ms / 1000).toFixed(1), seg = list[0];
+  store.set('timing', `Last translation: voice began ${s(total)} s after talking stopped. Google took ${s(seg.google)} s (${(seg.model || '?').replace('gemini-', '')}).`);
+}
+
 async function turn(list) {
   const ctrl = new AbortController(), { signal } = ctrl, mine = current = { ctrl, list };
-  const continued = continuing; continuing = false;
+  const continued = continuing, stopped = performance.now() - SILENCE_MS; continuing = false;
   show('thinking');
   let status, hint, failure;
   try {
@@ -209,7 +217,7 @@ async function turn(list) {
     // The words appear at the moment the voice starts.
     const heard = [], waiting = [];
     let begun = false;
-    const reveal = () => { if (signal.aborted) return; begun = true; waiting.splice(0).forEach(showWords); };
+    const reveal = () => { if (signal.aborted) return; if (!begun && waiting.length) timing(performance.now() - stopped, list); begun = true; waiting.splice(0).forEach(showWords); };
     const spoken = await say(async i => {
       if (i >= list.length) return undefined;
       let data = null;
@@ -313,6 +321,8 @@ function setup(message = '') {
   $('setup').hidden = false;
   $('setup').classList.toggle('new', !key || !!message);
   $('keyerr').textContent = message;
+  const status = { ready: `ready, speed ${voiceCost().toFixed(2)}`, downloading: `still downloading, ${voice.progress}%`, building: 'starting up', failed: 'could not load' };
+  $('speed').textContent = `Speed check. Voice: ${status[voice.state] || voice.state}. ${store.get('timing')}`;
 }
 $('keybtn').onclick = () => { close(); show('stopped'); setup(); };
 
