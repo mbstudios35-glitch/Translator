@@ -34,7 +34,7 @@ async function file(name, onBytes) {
   return all;
 }
 
-async function load(voice) {
+async function load() {
   // Download everything before building, so the two never compete for memory.
   let got = 0;
   for (const name of FILES) await file(name, n => { got += n; postMessage({ progress: Math.min(100, Math.floor(got / TOTAL * 100)) }); });
@@ -53,11 +53,12 @@ async function load(voice) {
   // voice.bin: six int64 sizes, then every voice's text style, then every voice's timing style.
   const bin = (await file('voice.bin', count)).buffer;
   const [n, a, b, , c, d] = Array.from(new BigInt64Array(bin, 0, 6), Number);
-  const ttl = new Float32Array(bin, 48 + voice * a * b * 4, a * b);
-  const dp = new Float32Array(bin, 48 + (n * a * b + voice * c * d) * 4, c * d);
+  const styles = Array.from({ length: n }, (_, v) => ({
+    style_ttl: new ort.Tensor('float32', new Float32Array(bin, 48 + v * a * b * 4, a * b), [1, a, b]),
+    style_dp: new ort.Tensor('float32', new Float32Array(bin, 48 + (n * a * b + v * c * d) * 4, c * d), [1, c, d]),
+  }));
   engine = {
-    sessions, ids: new Int32Array((await file('unicode_indexer.bin', count)).buffer),
-    style_ttl: new ort.Tensor('float32', ttl, [1, a, b]), style_dp: new ort.Tensor('float32', dp, [1, c, d]),
+    sessions, styles, ids: new Int32Array((await file('unicode_indexer.bin', count)).buffer),
   };
 }
 
@@ -69,12 +70,13 @@ function clean(text, lang) {
   return `<${lang}>${text}</${lang}>`;
 }
 
-async function synth(text, lang, steps, speed, id = Infinity) {
-  const { sessions: [timing, encoder, estimator, vocoder], ids, style_ttl, style_dp } = engine;
+async function synth(text, lang, voice, steps, id = Infinity) {
+  const { sessions: [timing, encoder, estimator, vocoder], ids, styles } = engine;
+  const { style_ttl, style_dp } = styles[voice];
   const chars = Array.from(clean(text, lang), ch => ids[ch.codePointAt(0)] ?? -1).filter(id => id >= 0);
   const text_ids = new ort.Tensor('int64', BigInt64Array.from(chars, BigInt), [1, chars.length]);
   const text_mask = new ort.Tensor('float32', new Float32Array(chars.length).fill(1), [1, 1, chars.length]);
-  const seconds = (await timing.run({ text_ids, style_dp, text_mask })).duration.data[0] / speed;
+  const seconds = (await timing.run({ text_ids, style_dp, text_mask })).duration.data[0];
   const { text_emb } = await encoder.run({ text_ids, style_ttl, text_mask });
 
   const len = Math.ceil(seconds * RATE / CHUNK);
@@ -91,19 +93,26 @@ async function synth(text, lang, steps, speed, id = Infinity) {
       current_step: new ort.Tensor('float32', [i], [1]),
     })).denoised_latent;
   }
-  return (await vocoder.run({ latent })).wav_tts.data.slice(0, Math.floor(seconds * RATE));
+  return trim((await vocoder.run({ latent })).wav_tts.data.subarray(0, Math.floor(seconds * RATE)));
 }
 
-// Sentence-sized pieces, so the first one can play while the rest are made.
+// Drops the silence around a phrase, so the pauses between phrases stay natural.
+function trim(wave) {
+  const limit = wave.reduce((m, v) => Math.max(m, Math.abs(v)), 0) * 0.015, edge = Math.round(RATE * 0.04);
+  let a = 0, b = wave.length;
+  while (a < b && Math.abs(wave[a]) < limit) a++;
+  while (b > a && Math.abs(wave[b - 1]) < limit) b--;
+  return wave.slice(Math.max(0, a - edge), Math.min(wave.length, b + edge * 2));
+}
+
+// Whole sentences, so the voice keeps its natural flow. Only a very long one is
+// cut, at a comma, because the model can't take more.
 function pieces(text) {
   const out = [];
   for (const s of text.match(/[^.!?]+[.!?]*["')]*\s*|[.!?]+/g) || [text]) {
-    if (out.length && (out.at(-1).length < 25 || s.trim().length < 8)) out[out.length - 1] += s; else out.push(s);
+    if (out.length && (out.at(-1).length < (out.length === 1 ? 12 : 25) || s.trim().length < 12)) out[out.length - 1] += s; else out.push(s);
   }
-  // A long opening sentence is cut at its first comma, so sound starts sooner.
-  const cut = out[0]?.length > 30 && out[0].slice(8).search(/[,;:] /);
-  if (typeof cut === 'number' && cut >= 0) out.splice(0, 1, out[0].slice(0, cut + 9), out[0].slice(cut + 9));
-  return out.map(s => s.trim()).filter(Boolean);
+  return out.flatMap(s => s.length < 220 ? [s] : s.match(/.{60,200}?[,;:](?=\s)|.+$/gs)).map(s => s.trim()).filter(Boolean);
 }
 
 let latest = 0, queue = Promise.resolve();
@@ -111,12 +120,21 @@ onmessage = ({ data: m }) => {
   if (m.stop) { latest = m.stop; return; }
   queue = queue.then(async () => {
     try {
-      if (m.load) { await load(m.voice); await synth('Hola.', 'es', 1, 1); postMessage({ ready: true }); return; }
-      for (const piece of pieces(m.text)) {
+      if (m.load) { 
+        await load();
+        await synth('Hola.', 'es', m.voice, 1); // the first run is always slow
+        const t = performance.now();
+        const test = await synth('Buenos días, ¿cómo está usted?', 'es', m.voice, 5);
+        postMessage({ ready: true, cost: (performance.now() - t) / 1000 / (test.length / RATE) });
+        return;
+      }
+      const list = pieces(m.text);
+      for (const [i, piece] of list.entries()) {
         if (m.id <= latest) break;
-        const samples = await synth(piece, m.lang, m.steps, m.speed, m.id);
+        const t = performance.now(), samples = await synth(piece, m.lang, m.voice, m.steps, m.id);
         if (!samples) break;
-        postMessage({ id: m.id, samples, rate: RATE }, [samples.buffer]);
+        const cost = (performance.now() - t) / 1000 / (samples.length / RATE);
+        postMessage({ id: m.id, samples, rate: RATE, cost, chars: piece.length, left: list.slice(i + 1).map(p => p.length) }, [samples.buffer]);
       }
       postMessage({ id: m.id, done: true });
     } catch (e) { postMessage({ id: m.id, error: String(e?.message || e) }); }

@@ -25,7 +25,7 @@ export class Detector {
     this.levels.push(this.smooth);
     const max = Math.round(FLOOR_MS / ms);
     if (this.levels.length > max) this.levels.shift();
-    return this.levels.length < max ? 0.003 : Math.min(...this.levels);
+    return this.levels.length < max ? 0.002 : Math.min(...this.levels);
   }
 
   // guard: level that counts as talking while the app itself is making sound
@@ -35,7 +35,7 @@ export class Detector {
     for (const s of frame) sum += s * s;
     const rms = Math.sqrt(sum / frame.length);
     const floor = this.floor(rms, ms);
-    const loud = rms > (this.talking ? Math.max(0.005, floor * 2) : Math.max(0.008, floor * 3, guard));
+    const loud = rms > (this.talking ? Math.max(0.003, floor * 2) : Math.max(0.005, floor * 3, guard));
 
     this.frames.push(frame);
     this.loudMs = loud ? this.loudMs + ms : 0;

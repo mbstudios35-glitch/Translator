@@ -24,16 +24,20 @@
   <div id="orb" aria-hidden="true"><i></i></div>
   <p id="hint"></p>
 </main>
-<button id="keybtn" type="button">Key</button>
+<button id="keybtn" type="button">Voice</button>
 
 <form id="setup" hidden>
-  <h1>One-time setup</h1>
-  <p>This app uses Google Gemini to understand and translate speech. It needs a free key, which stays on this phone. The voice (145 MB) downloads once, so use Wi-Fi the first time.</p>
-  <p><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key from Google</a>, copy it, then paste it here.</p>
-  <label for="key">Gemini key</label>
+  <h1 class="first">One-time setup</h1>
+  <h1 class="later">Pick a voice</h1>
+  <p class="later">Tap one to hear it.</p>
+  <div id="voices" class="later"></div>
+  <p id="voicenote" class="later" role="status"></p>
+  <p class="first">This app uses Google Gemini to understand and translate speech. It needs a free key, which stays on this phone. The voice (145 MB) downloads once, so use Wi-Fi the first time.</p>
+  <p class="first"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key from Google</a>, copy it, then paste it here.</p>
+  <label for="key">Gemini key<span class="later"> (leave empty to keep yours)</span></label>
   <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
   <p id="keyerr" role="alert"></p>
-  <button type="submit">Start</button>
+  <button type="submit" id="go">Start</button>
 </form>
 <script type="module" src="app.js"></script>
 </body>

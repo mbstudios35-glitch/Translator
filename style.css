@@ -32,3 +32,7 @@ body[data-state=stopped]{--bg:#e6e1d6}
 :focus-visible{outline:3px solid var(--ink);outline-offset:3px}
 @media(max-height:480px){#orb{width:64px;height:64px}#orb i{width:40px;height:40px}}
 @media(prefers-reduced-motion:reduce){#orb i{animation:none!important}}
+#setup.new .later,#setup:not(.new) .first{display:none}
+#voices{display:grid;gap:8px}
+#setup #voices button{background:#fff;color:var(--ink);border:2px solid var(--ink);text-align:left;padding:14px 16px}
+#setup #voices button[aria-pressed=true]{background:var(--ink);color:#fff}

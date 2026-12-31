@@ -1,6 +1,6 @@
 import { Detector } from './detector.js';
 import { translate, findModels, DEFAULT_MODELS } from './gemini.js';
-import { voice, loadVoice, prepare } from './voice.js';
+import { voice, VOICES, loadVoice, prepare } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -45,13 +45,12 @@ async function open() {
   try {
     if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      // Echo cancelling makes phones play everything at phone-call quality, so it stays off.
+      audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false },
     });
     if (document.hidden) return close();
-    if (!ctx) {
-      ctx = new AudioContext();
-      await ctx.audioWorklet.addModule('mic-worklet.js');
-    }
+    ctx ||= new AudioContext();
+    await (ctx.micReady ||= ctx.audioWorklet.addModule('mic-worklet.js'));
     // Allowed without a tap while the mic is live; never wait forever for it.
     await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 1500))]);
     if (ctx.state !== 'running') { close(); return show('stopped', 'Tap to start · Toca para empezar'); }
@@ -62,7 +61,7 @@ async function open() {
     node.port.onmessage = ({ data }) => {
       if (!['listening', 'thinking', 'speaking'].includes(state)) return;
       const rms = detector.push(data, state === 'speaking' ? guard() : 0);
-      if (state === 'speaking') loudest = Math.max(loudest, rms);
+      if (state === 'speaking') learn(rms);
       if (state === 'listening') $('orb').style.setProperty('--level', 1 + Math.min(0.7, rms * 6));
     };
     source = ctx.createMediaStreamSource(stream);
@@ -98,9 +97,23 @@ function begin(samples) {
 }
 
 // The mic stays on while the app talks, so it can tell when someone keeps going.
-// To avoid hearing itself, it learns how loud its own voice comes back in.
-let echo = 0.03, loudest = 0, replaying = false, last = null;
-const guard = () => replaying ? Infinity : Math.max(0.04, echo * 1.8);
+// To avoid hearing itself, it learns how much of its own voice comes back in
+// (0 = not learned yet, so nothing can interrupt the very first translation).
+let echo = 0, seen = [], recent = [], replaying = false, last = null;
+const wave = new Float32Array(2048);
+function guard() {
+  let level = 0;
+  if (voice.out) { voice.out.getFloatTimeDomainData(wave); level = Math.sqrt(wave.reduce((n, v) => n + v * v, 0) / wave.length); }
+  recent.push(level);
+  if (recent.length > 18) recent.shift(); // about 400 ms, to cover the sound's travel time
+  return replaying || !echo ? Infinity : Math.max(0.012, Math.max(...recent) * echo * 2);
+}
+function learn(rms) { const out = Math.max(...recent); if (out > 0.02) seen.push(rms / out); }
+function learned() {
+  if (seen.length < 20) return;
+  const high = seen.sort((a, b) => a - b)[Math.floor(seen.length * 0.97)];
+  echo = echo ? (echo + high) / 2 : Math.max(high, 1e-4);
+}
 const words = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean);
 function heardItself(transcript) {
   if (!last) return false;
@@ -134,7 +147,7 @@ async function turn(t) {
     if (ctrl.signal.aborted) return;
     if (t.continued && last && language === last.to && heardItself(transcript)) {
       // It was only the app's own voice: be less sensitive and say it again in full.
-      echo = Math.max(echo * 1.5, loudest); replaying = true;
+      echo *= 1.7; replaying = true; seen = [];
       $('translation').textContent = last.translation; $('heard').textContent = last.heard;
       show('speaking', last.to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
       t.speech?.stop(); t.speech = null;
@@ -147,9 +160,9 @@ async function turn(t) {
       $('heard').textContent = transcript;
       show('speaking', to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
       last = { text: said || translation, to, translation, heard: transcript };
-      loudest = 0;
+      seen = [];
       const spoken = await say(t, last.text, to, ctrl.signal);
-      if (spoken && !ctrl.signal.aborted) echo = Math.max(0.02, (echo + loudest) / 2);
+      if (spoken && !ctrl.signal.aborted) learned();
       if (!spoken) hint = 'Tap the screen once to turn on the voice.';
     } else { status = "Didn't catch that · No entendí"; }
   } catch (e) {
@@ -221,16 +234,42 @@ document.addEventListener('visibilitychange', () => {
   else if ($('setup').hidden) open();
 });
 
-// ---------- One-time key ----------
+// ---------- Settings: voice and key ----------
 function setup(message = '') {
   $('app').hidden = $('keybtn').hidden = true;
   $('setup').hidden = false;
+  $('setup').classList.toggle('new', !key || !!message);
   $('keyerr').textContent = message;
 }
 $('keybtn').onclick = () => { close(); show('stopped'); setup(); };
+
+voice.id = VOICES.some(([id]) => String(id) === store.get('voice')) ? +store.get('voice') : VOICES[0][0];
+let sample;
+for (const [id, name] of VOICES) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = name; b.setAttribute('aria-pressed', id === voice.id);
+  b.onclick = async () => {
+    voice.id = id; store.set('voice', id);
+    for (const o of $('voices').children) o.setAttribute('aria-pressed', o === b);
+    sample?.abort(); sample = new AbortController();
+    ctx ||= new AudioContext(); ctx.resume();
+    if (voice.state !== 'ready') { $('voicenote').textContent = voice.state === 'failed' ? 'The voice could not load on this phone.' : 'The voice is still loading. Try again in a moment.'; return; }
+    $('voicenote').textContent = '';
+    const { signal } = sample;
+    const es = prepare('¡Hola, buenos días! ¿Cómo se siente hoy?', 'es'), en = prepare('Hi there! It’s so nice to see you today.', 'en');
+    signal.addEventListener('abort', () => { es.stop(); en.stop(); });
+    if (await es.play(ctx, signal) && !signal.aborted) await en.play(ctx, signal);
+  };
+  $('voices').append(b);
+}
 $('setup').onsubmit = async e => {
   e.preventDefault();
-  const next = $('key').value.trim() || key, button = e.target.querySelector('button');
+  sample?.abort();
+  if (key && !$('key').value.trim() && !$('setup').classList.contains('new')) {
+    $('setup').hidden = true; $('app').hidden = $('keybtn').hidden = false;
+    return open();
+  }
+  const next = $('key').value.trim() || key, button = e.target.querySelector('#go');
   button.disabled = true; $('keyerr').textContent = 'Checking…';
   try {
     models = await findModels(next);
