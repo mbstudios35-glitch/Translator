@@ -3,6 +3,9 @@ export const SILENCE_MS = 600;    // quiet needed before the translation is spok
 export const HEADSTART_MS = 300;  // quiet after which translation starts in the background
 export const LONG_SILENCE_MS = 900; // the same, once someone has talked for a while: they pause longer
 const LONG_TURN_MS = 8000;
+// To interrupt the app, someone must be at least this loud compared with the person
+// who just spoke: close to the phone, not in the background. Higher = harder.
+const NEAR = 0.4;
 const START_MS = 60, BUTT_IN_MS = 100, MIN_VOICED_MS = 250, PREROLL_MS = 400, HELD_PREROLL_MS = 1000, MAX_MS = 120000, FLOOR_MS = 4000;
 
 export class Detector {
@@ -43,9 +46,9 @@ export class Detector {
     // Follow the main speaker: once their level is known, people talking further
     // away don't count as them carrying on.
     const own = person !== undefined;
-    const loud = own ? person > Math.max(0.002, this.voice * 0.1)
+    const loud = own ? person > Math.max(0.002, this.voice * NEAR)
       : rms > (this.talking ? Math.max(0.003, floor * 2, this.voice * 0.14)
-        : Math.max(0.005, floor * 3, this.held ? this.voice * 0.2 : 0));
+        : Math.max(0.005, floor * 3, this.held ? this.voice * 0.35 : 0));
     if (this.talking && loud && !own) this.voice += (rms - this.voice) * (rms > this.voice ? 0.2 : 0.01);
 
     this.frames.push(frame);
