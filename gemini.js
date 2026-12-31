@@ -54,11 +54,12 @@ export function warm(key) {
   call(`models/${FIRST}`, key).catch(() => {});
 }
 
-// onPartial(language, text so far) lets the voice begin before the answer is complete.
-export async function translate(key, models, samples, rate, signal, onPartial = () => {}, before = null) {
+// onPartial(language, text so far, spoken form once the text is complete) lets the
+// voice and the words begin before the whole answer is there.
+export async function translate(key, models, samples, rate, signal, onPartial = () => {}, before = null, note = '', rush = null) {
   const body = {
     systemInstruction: { parts: [{ text: PROMPT }] },
-    contents: [{ role: 'user', parts: [...(before ? [{ text: `The speaker is in the middle of a longer turn. So far they said: "${before.heard}"\nThat was translated as: "${before.translation}"\nThe audio carries straight on from there. Transcribe and translate only the audio, as a continuation; never repeat the earlier part. If it stops mid-sentence, let the translation stop there too.` }] : []), { inlineData: { mimeType: 'audio/wav', data: base64(wav16k(samples, rate)) } }] }],
+    contents: [{ role: 'user', parts: [...(note ? [{ text: note }] : []), ...(before ? [{ text: `The speaker is in the middle of a longer turn. So far they said: "${before.heard}"\nThat was translated as: "${before.translation}"\nThe audio carries straight on from there. Transcribe and translate only the audio, as a continuation; never repeat the earlier part. If it stops mid-sentence, let the translation stop there too.` }] : []), { inlineData: { mimeType: 'audio/wav', data: base64(wav16k(samples, rate)) } }] }],
     generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA },
     // An interpreter must pass on whatever was said, medical talk included.
     safetySettings: ['HARASSMENT', 'HATE_SPEECH', 'SEXUALLY_EXPLICIT', 'DANGEROUS_CONTENT'].map(c => ({ category: `HARM_CATEGORY_${c}`, threshold: 'BLOCK_NONE' })),
@@ -98,6 +99,9 @@ export async function translate(key, models, samples, rate, signal, onPartial = 
           if (!running) reject(e);
         });
       };
+      // The person is waiting now: don't give a slow model any more time.
+      const hurry = () => { if (running === 1 && next === 1) start(); };
+      rush?.then(() => setTimeout(hurry, 700));
       start();
     });
   } finally { clearTimeout(giveUp); stop(); }
@@ -114,7 +118,7 @@ async function ask(model, key, body, signal, onPartial) {
     return send();
   });
   const reader = res.body.getReader(), dec = new TextDecoder();
-  let buf = '', text = '', ended = '';
+  let buf = '', text = '', ended = '', told = false;
   for (;;) {
     const { done, value } = await reader.read();
     buf += done ? '\n' : dec.decode(value, { stream: true });
@@ -128,7 +132,11 @@ async function ask(model, key, body, signal, onPartial) {
     }
     if (done) break;
     const language = text.match(/"language"\s*:\s*"(en|es)"/)?.[1], so = text.match(/"translation"\s*:\s*"((?:[^"\\]|\\.)*)/)?.[1];
-    if (language && so) { try { onPartial(language, JSON.parse(`"${so}"`)); } catch { /* cut mid-character: wait for more */ } }
+    const all = text.match(/"translation"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"spoken"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    if (language && all && !told) { // complete, apart from the transcript
+      told = true;
+      try { onPartial(language, JSON.parse(`"${all[1]}"`), JSON.parse(`"${all[2]}"`)); } catch { /* the final answer will tell */ }
+    } else if (language && so && !told) { try { onPartial(language, JSON.parse(`"${so}"`)); } catch { /* cut mid-character: wait for more */ } }
   }
   // Cut short or withheld is a failure, not silence: another model gets a try.
   if (!text || (ended && ended !== 'STOP')) throw new ApiError(500, `Incomplete answer: ${ended}`);

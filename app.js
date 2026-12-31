@@ -37,6 +37,7 @@ function show(next, status, hint = '') {
   next === 'done' ? label('again', 'New message', 'Mensaje nuevo') : label('again', 'Start over', 'Empezar de nuevo');
   $('status').textContent = twoLines(status ?? STATUS[next]);
   $('hint').textContent = twoLines(hint || (next === 'listening' ? voiceNote() : ''));
+  $('time').textContent = '';
   $('orb').style.setProperty('--level', 1);
   document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.body).getPropertyValue('--bg').trim();
 }
@@ -127,7 +128,7 @@ let deafUntil = 0;
 // would use them up in a long talk, so from a certain point only pieces that will
 // be kept are sent before the end.
 let asks = [];
-const busy = () => { asks = asks.filter(t => performance.now() - t < 60000); return asks.length >= 6; };
+const busy = () => { asks = asks.filter(t => performance.now() - t < 60000); return asks.length >= 14; };
 
 // How many seconds of it are actually speech.
 function spokenSeconds(samples) {
@@ -135,6 +136,19 @@ function spokenSeconds(samples) {
   for (let i = 0; i + n <= samples.length; i += n) { let s = 0; for (let j = i; j < i + n; j++) s += samples[j] * samples[j]; levels.push(Math.sqrt(s / n)); }
   const top = [...levels].sort((a, b) => a - b)[Math.floor(levels.length * 0.9)] || 1;
   return levels.filter(l => l > top * 0.2).length * n / ctx.sampleRate;
+}
+
+// Which language a text is in, going by its commonest words; '' if unclear.
+const COMMON = {
+  es: new Set('el la los las un una de del que y en es está estoy estás están esto por para con se le lo mi su sus te tu cómo pero más muy hoy qué dónde cuándo quién sí yo ella usted ustedes hola gracias buenos buenas días tengo tiene quiero puede favor señor señora bien ya si al hay ser fue ahora aquí también porque mañana duele necesita necesito'.split(' ')),
+  en: new Set('the an of and to in is are was were i you she it we they my your his her their this that for with not have do does did what where when who how why but on at be can will would please hello hi thank thanks yes good morning today tomorrow very much am need needs want from if so there here now hurts let up out'.split(' ')),
+};
+function languageOf(text) {
+  const list = text.toLowerCase().match(/[a-záéíóúüñ]+/g) || [];
+  let es = (text.match(/[¿¡ñáéíóú]/g) || []).length ? 1 : 0, en = 0;
+  for (const w of list) { if (COMMON.es.has(w)) es++; if (COMMON.en.has(w)) en++; }
+  const enough = list.length <= 3 ? 1 : 2;
+  return es > en * 2 && es >= enough ? 'es' : en > es * 2 && en >= enough ? 'en' : '';
 }
 
 // Just the words, to compare two texts.
@@ -146,8 +160,9 @@ function begin(samples, before) {
   const ctrl = new AbortController(), { signal } = ctrl;
   const seg = { samples, seconds: samples.length / ctx.sampleRate, failed: false, speech: null, data: null, drop(redo) { ctrl.abort(); seg.speech?.stop(redo); seg.speech = null; } };
   const asked = performance.now();
-  let said = '';
+  let said = '', saidFrom = '';
   const speak = (language, text) => {
+    if (languageOf(text) === language) return false; // not translated after all
     if (signal.aborted || voice.state !== 'ready') return false;
     seg.speech ||= prepare(language === 'en' ? 'es' : 'en');
     seg.speech.add(text);
@@ -158,12 +173,25 @@ function begin(samples, before) {
   const context = known.length ? { heard: known.map(d => d.heard).join(' '), translation: known.map(d => d.translation).join(' ') } : null;
   // Voice the first sentence before the rest is known. Numbers wait for their
   // spelled-out form.
-  const ask = (list = models, before = context) => translate(key, list, samples, rate, signal, (language, text) => {
+  let rush;
+  const rushed = new Promise(r => { rush = r; });
+  seg.hurry = rush;
+  let voiced;
+  seg.voiced = new Promise(r => { voiced = r; }); // all of it is being spoken, though the rest of the answer isn't in yet
+  const ask = (list = models, before = context, note = '') => translate(key, list, samples, rate, signal, (language, text, spoken) => {
+    if (languageOf(text) !== language && (seg.partial?.language !== language || text.length > seg.partial.text.length)) { seg.partial = { language, text }; seg.onpartial?.(); }
+    if (spoken !== undefined) { // the whole translation is known
+      const whole = (spoken || text).trim();
+      if (!whole || (said && !whole.startsWith(said))) return;
+      const rest = whole.slice(said.length).trim();
+      if (rest && speak(language, rest)) { said = whole; saidFrom = language; seg.google ??= performance.now() - asked; voiced(); }
+      return;
+    }
     if (said || !/[.!?]\s+\S/.test(text)) return;
     const [first, next] = sentences(text);
     if (!next || /[\d$€%°&+=@/]/.test(first)) return;
-    if (speak(language, first)) said = first;
-  }, before);
+    if (speak(language, first)) { said = first; saidFrom = language; }
+  }, before, note, rushed);
   // Every piece matters: keep trying, waiting for the limit to pass if need be.
   const insist = async () => {
     const until = performance.now() + 75000;
@@ -181,6 +209,14 @@ function begin(samples, before) {
   seg.result = insist().then(async r => {
     // Given what came before, a short piece sometimes comes back empty, or as a repeat
     // of the earlier words. Then ask about it on its own: nothing may be left out.
+    // Both halves in the same language? Then it was repeated, not translated.
+    const from = languageOf(r.transcript || '') || r.language, to = languageOf(r.translation || '');
+    const copied = r.transcript && plain(r.transcript) === plain(r.translation || '') && plain(r.transcript).split(' ').length > 2;
+    if ((to && to === from) || copied) {
+      const [spoke, want] = from === 'es' ? ['Spanish', 'English'] : ['English', 'Spanish'];
+      const again = await ask(models, context, `The speaker is speaking ${spoke}. Write "translation" in ${want}, and "transcript" in ${spoke}.`).catch(() => r);
+      if (languageOf(again.translation || '') !== from) r = { ...again, language: from };
+    } else if (to) r.language = from;
     const now = plain(r.transcript || '');
     if (context && length > 0.3 && (!r.translation || (now.includes(' ') && ` ${plain(context.heard)} `.includes(` ${now} `)))) {
       const alone = await ask(models, null).catch(() => r);
@@ -188,14 +224,14 @@ function begin(samples, before) {
     }
     // Far too few words for that much talking: something was skipped. Ask another.
     const size = x => (x.transcript || '').length;
-    if (length < 5 || size(r) > length * 4 || models.length < 2) return r;
+    if (length < 5 || size(r) > length * 2.5 || models.length < 2) return r;
     const other = await ask(models.filter(m => m !== r.model)).catch(() => r);
     return size(other) > size(r) ? other : r;
   }).then(r => {
-    seg.google = performance.now() - asked; seg.model = r.model;
+    seg.google ??= performance.now() - asked; seg.model = r.model;
     if (!r.translation || (r.language !== 'en' && r.language !== 'es')) { seg.speech?.stop(); seg.speech = null; seg.unclear = length > 1; return null; }
     const text = (r.spoken || r.translation).trim();
-    if (said && !text.startsWith(said)) { seg.speech?.stop(); seg.speech = null; said = ''; }
+    if (said && (!text.startsWith(said) || saidFrom !== r.language)) { seg.speech?.stop(); seg.speech = null; said = ''; }
     const rest = text.slice(said.length).trim();
     if (rest) speak(r.language, rest);
     seg.data = { language: r.language, to: r.language === 'en' ? 'es' : 'en', text, translation: r.translation.trim(), heard: (r.transcript || '').trim() };
@@ -255,6 +291,23 @@ function startOver() {
 }
 
 function clearWords() { $('translation').textContent = $('heard').textContent = ''; $('words').classList.remove('long'); $('words').hidden = true; }
+// A translation that is still coming in.
+const previewed = [];
+function dropPreview() { previewed.splice(0).forEach(n => n.remove()); }
+function preview({ language, text }) {
+  const to = language === 'en' ? 'es' : 'en', box = $('translation'), span = document.createElement('span');
+  if (!shownPart()) languages(language, to);
+  span.textContent = (shownPart() ? ' ' : '') + text;
+  box.append(span); previewed.push(span);
+  $('words').classList.toggle('long', box.textContent.length > 110);
+}
+function languages(from, to) {
+  document.body.dataset.to = $('translation').lang = to;
+  $('heard').lang = from;
+  const name = { en: 'English', es: 'Español' };
+  $('fromname').textContent = name[from]; $('toname').textContent = name[to];
+  $('words').hidden = false;
+}
 const shownPart = () => $('translation').textContent.length > 0;
 function showWords(seg) {
   const { data } = seg;
@@ -265,11 +318,7 @@ function showWords(seg) {
     el.append(el.childNodes.length ? ' ' : '', span);
     return span;
   };
-  document.body.dataset.to = $('translation').lang = data.to;
-  $('heard').lang = data.language;
-  const name = { en: 'English', es: 'Español' };
-  $('fromname').textContent = name[data.language]; $('toname').textContent = name[data.to];
-  $('words').hidden = false;
+  languages(data.language, data.to);
   seg.spans = [add($('heard'), data.heard), add($('translation'), data.translation)];
   $('words').classList.toggle('long', Math.max($('translation').textContent.length, $('heard').textContent.length) > 110);
 }
@@ -284,8 +333,10 @@ function follow(seg) {
 // Shown on the Voice screen, to tell which part is slow on a given phone.
 function timing(total, list) {
   const s = ms => (ms / 1000).toFixed(1), seg = list[0];
+  lastTime = `${s(total)} s · Google ${s(seg.google)} · voice ${voiceCost().toFixed(2)} ×${voice.threads}`;
   store.set('timing', `Last translation: voice began ${s(total)} s after Translate was pressed. Google took ${s(seg.google)} s (${(seg.model || '?').replace('gemini-', '')}).`);
 }
+let lastTime = '';
 
 async function turn(list) {
   const ctrl = new AbortController(), { signal } = ctrl, mine = current = { ctrl, list }, pressed = performance.now();
@@ -293,22 +344,26 @@ async function turn(list) {
   let status, hint, failure;
   try {
     clearWords();
-    // All the words appear at the moment the voice starts; any still being
-    // translated are added as soon as they are known.
+    // The words appear as soon as they come in, without waiting for the voice.
     const heard = [];
     let begun = false, waiting = false, shown = 0;
+    list.forEach(seg => seg.hurry?.());
     const reveal = () => {
-      if (signal.aborted || !begun) return;
+      if (signal.aborted) return;
+      dropPreview();
       for (; shown < list.length && list[shown].done; shown++) showWords(list[shown]);
+      if (list[shown]?.partial && !list[shown].done) preview(list[shown].partial);
       if (state === 'thinking' && shownPart()) show('speaking', waiting ? 'Getting the voice ready · Preparando la voz' : undefined);
     };
+    list.forEach(seg => { seg.onpartial = reveal; });
     list.forEach(seg => seg.result.catch(() => {}).then(() => { seg.done = true; reveal(); }));
+    reveal();
     const spoken = await say(async i => {
       if (i >= list.length) return undefined;
       let data = null;
-      try { data = await list[i].result; } catch (e) { failure = e; }
+      try { data = await Promise.race([list[i].result, list[i].voiced.then(() => true)]); } catch (e) { failure = e; }
       if (signal.aborted || !data) return null;
-      heard.push(data);
+      heard.push(list[i]);
       return list[i];
     }, signal, i => {
       if (signal.aborted) return;
@@ -317,7 +372,9 @@ async function turn(list) {
       reveal(); follow(list[i]);
     }, () => { if (!signal.aborted) { begun = waiting = true; reveal(); } });
     if (signal.aborted) return;
-    begun = true; reveal();
+    await Promise.all(list.map(s => s.result.catch(e => { failure = e; })));
+    if (signal.aborted) return;
+    begun = true; await null; reveal();
     if (failure) throw failure;
     if (!heard.length) { startOver(); return listen('Didn’t catch that, say it again · No entendí, repita por favor'); }
     if (!spoken) hint = 'No sound? Press Play again · ¿Sin sonido? Toque Repetir';
@@ -330,7 +387,9 @@ async function turn(list) {
       : shownPart() ? 'Part of it is missing · Falta una parte' : 'Translation failed · No se pudo traducir';
     hint = 'Nothing you said is lost · No se perdió nada de lo que dijo';
   }
-  if (current === mine) show(failure || status ? 'failed' : 'done', status, hint);
+  if (current !== mine) return;
+  show(failure || status ? 'failed' : 'done', status, hint);
+  $('time').textContent = lastTime;
 }
 
 // ---------- Voice ----------
@@ -351,6 +410,8 @@ async function say(next, signal, onstart, onwait) {
     const result = await playAll(async i => {
       const seg = await next(start + i);
       if (seg && (!seg.speech || seg.speech.list.some(({ p }) => p.failed))) {
+        await seg.result.catch(() => {});
+        if (!seg.data) return null;
         seg.speech = prepare(seg.data.to); seg.speech.add(seg.data.text);
       }
       return seg && seg.speech;
@@ -360,8 +421,10 @@ async function say(next, signal, onstart, onwait) {
     from += result.broken; // the voice had to be restarted: go on from there
   }
   for (let i = from, seg; !signal.aborted && (seg = await next(i)) !== undefined; i++) {
-    if (seg) onstart(i);
-    if (seg) heard = await sayOnDevice(seg.data.text, seg.data.to, signal);
+    if (seg) await seg.result.catch(() => {});
+    if (!seg?.data) continue;
+    onstart(i);
+    heard = await sayOnDevice(seg.data.text, seg.data.to, signal);
   }
   return heard;
 }

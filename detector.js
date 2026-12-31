@@ -1,7 +1,7 @@
 // Collects everything said until the Translate button is pressed. Nothing here
 // decides that someone is finished; it only finds good places to divide long
 // speech, so that each stretch can be translated while the talking goes on.
-const HEADSTART_MS = 300;     // quiet after which a stretch is translated in the background
+const HEADSTART_MS = 220;     // quiet after which a stretch is translated in the background
 const SHORT_PAUSE_MS = 160, ANY_PAUSE_AFTER_MS = 15000; // a long stretch takes a shorter pause
 const CUT_AFTER_MS = 20000;   // no pause at all: cut at the quietest moment
 const START_MS = 60, MIN_VOICED_MS = 250, PREROLL_MS = 400, FLOOR_MS = 4000;

@@ -1,7 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" translate="no" class="notranslate">
 <head>
 <meta charset="utf-8">
+<!-- Browsers must not translate this page: it shows two languages on purpose. -->
+<meta name="google" content="notranslate">
 <title>Habla</title>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="description" content="Speak English, hear Spanish. Speak Spanish, hear English.">
@@ -15,7 +17,7 @@
 <link rel="icon" href="icon-192.png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body data-state="starting">
+<body data-state="starting" translate="no" class="notranslate">
 <main id="app">
   <p id="status" role="status">Starting… · Iniciando…</p>
   <div id="words" aria-live="polite" hidden>
@@ -24,6 +26,7 @@
   </div>
   <div id="orb" aria-hidden="true"><i></i></div>
   <p id="hint"></p>
+  <p id="time"></p>
   <div id="buttons">
     <button id="translate" type="button" hidden><b>Translate</b><span lang="es">Traducir</span></button>
     <button id="replay" type="button" hidden><b>Play again</b><span lang="es">Repetir</span></button>

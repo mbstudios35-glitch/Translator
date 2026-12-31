@@ -64,3 +64,4 @@ body[data-state=stopped]{--bg:#e6e1d6}
 .unneeded{visibility:hidden}
 [data-state=done] #orb,[data-state=failed] #orb{display:none}
 #buttons #replay{flex-basis:100%;min-height:62px;flex-direction:row;gap:10px}
+#time{font-size:12px;opacity:.8}#time:empty{display:none}
