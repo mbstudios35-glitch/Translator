@@ -1,13 +1,15 @@
 // Decides when someone is talking and when they have finished.
-export const SILENCE_MS = 1000;   // quiet needed before the translation is spoken
-export const HEADSTART_MS = 550;  // quiet after which translation starts in the background
+export const SILENCE_MS = 800;    // quiet needed before the translation is spoken
+export const HEADSTART_MS = 350;  // quiet after which translation starts in the background
 const START_MS = 60, BUTT_IN_MS = 160, MIN_VOICED_MS = 250, PREROLL_MS = 400, MAX_MS = 120000, FLOOR_MS = 4000;
 
 export class Detector {
-  // After end(), what was said is held until release(). If talking starts again
-  // before that, the person wasn't finished: start(true), and the next audio
-  // runs from the beginning of what they said.
-  // on: { start(continued), pause(samples), resume(), end(samples), cancel() }
+  // Long speech is handled in stretches: on.keep(quietMs) is asked, whenever talking picks
+  // up again after a pause, whether what came before is done with. If so, the next
+  // audio starts after it; if not, it starts from the beginning of that stretch.
+  // After end(), the last stretch is held until release(), in case the person
+  // wasn't finished after all: then start(true).
+  // on: { start(continued), pause(samples), keep(), end(samples), cancel() }
   constructor(rate, on) { this.rate = rate; this.on = on; this.levels = []; this.reset(); }
 
   reset() {
@@ -46,9 +48,10 @@ export class Detector {
         const continued = !!this.held;
         this.talking = true; this.quietMs = 0;
         this.voicedMs = continued ? MIN_VOICED_MS : this.loudMs;
-        if (continued) { this.frames = [...this.held, ...this.frames]; this.held = null; }
-        this.lastLoud = this.frames.length;
         this.on.start(continued);
+        if (continued && !this.on.keep(SILENCE_MS)) this.frames = [...this.held, ...this.frames];
+        this.held = null;
+        this.lastLoud = this.frames.length;
       }
       return rms;
     }
@@ -56,8 +59,14 @@ export class Detector {
     // A single click or bump must not count as someone resuming.
     if (loud) this.voicedMs += ms;
     if (this.loudMs >= START_MS) {
+      if (this.paused) {
+        this.paused = false;
+        if (this.on.keep(this.quietMs)) { // begin a new stretch, a moment before this word
+          this.frames = this.frames.slice(-Math.ceil((this.loudMs + 150) / ms));
+          this.voicedMs = MIN_VOICED_MS;
+        }
+      }
       this.quietMs = 0; this.lastLoud = this.frames.length;
-      if (this.paused) { this.paused = false; this.on.resume(); }
     } else this.quietMs += ms;
 
     if (this.quietMs >= HEADSTART_MS && !this.paused && this.voicedMs >= MIN_VOICED_MS) {
@@ -72,8 +81,7 @@ export class Detector {
     const ok = this.voicedMs >= MIN_VOICED_MS, audio = ok && this.audio(ms);
     const held = ok && this.spoken(ms);
     this.reset();
-    if (ok) this.held = held;
-    ok ? this.on.end(audio) : this.on.cancel();
+    if (ok) { this.held = held; this.on.end(audio); } else if (this.on.cancel()) this.held = [];
   }
 
   // Everything said so far, trimmed to 300 ms after the last word.

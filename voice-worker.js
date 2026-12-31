@@ -11,6 +11,8 @@ const CACHE = 'habla-voice-2'; // change when the voice files change
 const FILES = ['duration_predictor.int8.onnx', 'text_encoder.int8.onnx', 'vector_estimator.int8.onnx', 'vocoder-clean.onnx', 'voice.bin', 'unicode_indexer.bin'];
 const TOTAL = 145219609; // bytes, for the progress figure
 const RATE = 44100, CHUNK = 512 * 6, CHANNELS = 24 * 6;
+const FIRST_PART = 9, LOOK_BACK = 16; // in frames of 70 ms
+const OVERLAP = 441; // 10 ms shared by both parts, for a seamless join
 let engine;
 
 async function file(name, onBytes) {
@@ -70,7 +72,9 @@ function clean(text, lang) {
   return `<${lang}>${text}</${lang}>`;
 }
 
-async function synth(text, lang, voice, steps, id = Infinity) {
+// Hands over the speech in up to two parts, so that the first can already play
+// while the second is made. onPart gets { samples, last, total, rest }.
+async function synth(text, lang, voice, steps, onPart, id = 0) {
   const { sessions: [timing, encoder, estimator, vocoder], ids, styles } = engine;
   const { style_ttl, style_dp } = styles[voice];
   const chars = Array.from(clean(text, lang), ch => ids[ch.codePointAt(0)] ?? -1).filter(id => id >= 0);
@@ -87,56 +91,67 @@ async function synth(text, lang, voice, steps, id = Infinity) {
   const total_step = new ort.Tensor('float32', [steps], [1]);
   for (let i = 0; i < steps; i++) {
     await new Promise(r => setTimeout(r)); // lets a "stop" message in
-    if (id <= latest) return null;
+    if (stopped.has(id)) return;
     latent = (await estimator.run({
       noisy_latent: latent, text_emb, style_ttl, latent_mask, text_mask, total_step,
       current_step: new ort.Tensor('float32', [i], [1]),
     })).denoised_latent;
   }
-  return trim((await vocoder.run({ latent })).wav_tts.data.subarray(0, Math.floor(seconds * RATE)));
+  const sound = async (from, to) => (await vocoder.run({
+    latent: from || to < len ? cut(latent, from, to) : latent,
+  })).wav_tts.data;
+  const end = Math.floor(seconds * RATE);
+  if (len < FIRST_PART + 6) return onPart({ samples: trim((await sound(0, len)).subarray(0, end), true, true), last: true, total: seconds, rest: 0 });
+
+  // The vocoder only looks backwards, so the start can be made without the rest,
+  // and the rest only needs a little of what came before.
+  const t = performance.now();
+  const head = await sound(0, FIRST_PART), join = FIRST_PART * CHUNK;
+  const perFrame = (performance.now() - t) / 1000 / FIRST_PART, from = Math.max(0, FIRST_PART - LOOK_BACK);
+  onPart({ samples: trim(head.subarray(0, join), true, false), last: false, total: seconds, rest: perFrame * (len - from) });
+  await new Promise(r => setTimeout(r));
+  if (stopped.has(id)) return;
+  const tail = await sound(from, len), skip = from * CHUNK;
+  onPart({ samples: trim(tail.subarray(join - OVERLAP - skip, end - skip), false, true), last: true, total: seconds, rest: 0 });
+}
+
+function cut(latent, from, to) {
+  const len = latent.dims[2], n = to - from, out = new Float32Array(CHANNELS * n);
+  for (let c = 0; c < CHANNELS; c++) out.set(latent.data.subarray(c * len + from, c * len + to), c * n);
+  return new ort.Tensor('float32', out, [1, CHANNELS, n]);
 }
 
 // Drops the silence around a phrase, so the pauses between phrases stay natural.
-function trim(wave) {
-  const limit = wave.reduce((m, v) => Math.max(m, Math.abs(v)), 0) * 0.015, edge = Math.round(RATE * 0.04);
+function trim(wave, start, finish) {
+  const limit = wave.reduce((m, v) => Math.max(m, Math.abs(v)), 0) * 0.015, edge = Math.round(RATE * 0.03);
   let a = 0, b = wave.length;
-  while (a < b && Math.abs(wave[a]) < limit) a++;
-  while (b > a && Math.abs(wave[b - 1]) < limit) b--;
+  while (start && a < b && Math.abs(wave[a]) < limit) a++;
+  while (finish && b > a && Math.abs(wave[b - 1]) < limit) b--;
   return wave.slice(Math.max(0, a - edge), Math.min(wave.length, b + edge * 2));
 }
 
-// Whole sentences, so the voice keeps its natural flow. Only a very long one is
-// cut, at a comma, because the model can't take more.
-function pieces(text) {
-  const out = [];
-  for (const s of text.match(/[^.!?]+[.!?]*["')]*\s*|[.!?]+/g) || [text]) {
-    if (out.length && (out.at(-1).length < (out.length === 1 ? 12 : 25) || s.trim().length < 12)) out[out.length - 1] += s; else out.push(s);
-  }
-  return out.flatMap(s => s.length < 220 ? [s] : s.match(/.{60,200}?[,;:](?=\s)|.+$/gs)).map(s => s.trim()).filter(Boolean);
-}
-
-let latest = 0, queue = Promise.resolve();
+const stopped = new Set();
+let queue = Promise.resolve();
 onmessage = ({ data: m }) => {
-  if (m.stop) { latest = m.stop; return; }
+  if (m.stop) { stopped.add(m.stop); return; }
   queue = queue.then(async () => {
     try {
       if (m.load) { 
         await load();
-        await synth('Hola.', 'es', m.voice, 1); // the first run is always slow
+        const none = () => {};
+        await synth('Hola, buenos días.', 'es', m.voice, 1, none); // the first run is always slow
         const t = performance.now();
-        const test = await synth('Buenos días, ¿cómo está usted?', 'es', m.voice, 5);
-        postMessage({ ready: true, cost: (performance.now() - t) / 1000 / (test.length / RATE) });
+        let total;
+        await synth('Buenos días, ¿cómo está usted?', 'es', m.voice, 5, p => { total = p.total; });
+        postMessage({ ready: true, cost: (performance.now() - t) / 1000 / total });
         return;
       }
-      const list = pieces(m.text);
-      for (const [i, piece] of list.entries()) {
-        if (m.id <= latest) break;
-        const t = performance.now(), samples = await synth(piece, m.lang, m.voice, m.steps, m.id);
-        if (!samples) break;
-        const cost = (performance.now() - t) / 1000 / (samples.length / RATE);
-        postMessage({ id: m.id, samples, rate: RATE, cost, chars: piece.length, left: list.slice(i + 1).map(p => p.length) }, [samples.buffer]);
-      }
-      postMessage({ id: m.id, done: true });
+      if (stopped.has(m.id)) return;
+      const t = performance.now();
+      await synth(m.text, m.lang, m.voice, m.steps, p => {
+        const cost = (performance.now() - t) / 1000 / p.total;
+        postMessage({ id: m.id, piece: m.piece, rate: RATE, cost, ...p }, [p.samples.buffer]);
+      }, m.id);
     } catch (e) { postMessage({ id: m.id, error: String(e?.message || e) }); }
   });
 };
