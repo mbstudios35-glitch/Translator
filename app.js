@@ -1,7 +1,6 @@
 import { Detector } from './detector.js';
-import { Echo } from './echo.js';
 import { translate, warm, findModels, DEFAULT_MODELS } from './gemini.js';
-import { voice, VOICES, loadVoice, checkVoice, voiceCost, prepare, playAll, output, sentences } from './voice.js';
+import { voice, VOICES, loadVoice, checkVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -14,28 +13,42 @@ if (!models.length) models = DEFAULT_MODELS;
 let state = 'starting', ctx, stream, source, detector, wake, opening = false, muted = false, heardMic = 0, opened = 0, alive = false, session = 0;
 let deviceVoice = false; // phones only allow their built-in voice after a tap
 
+// States: starting, listening, thinking (translating), speaking, done (finished
+// speaking, the text stays), failed (done, but something is missing), stopped.
 const STATUS = {
-  starting: 'Starting…', listening: 'Listening · Escuchando', thinking: 'Translating · Traduciendo',
-  speaking: '', stopped: 'Paused · En pausa',
+  starting: 'Starting… · Iniciando…', listening: 'Listening · Escuchando', thinking: 'Translating · Traduciendo',
+  speaking: 'Speaking · Hablando', done: 'Done · Listo', stopped: 'Tap to start · Toque para empezar',
 };
+// Each button reads the same in both languages.
+function label(id, en, es) { const [a, b] = $(id).querySelectorAll('b, span'); a.textContent = en; b.textContent = es; }
+const twoLines = text => text.replaceAll(' · ', '\n'); // English above, Spanish below
 function show(next, status, hint = '') {
   state = document.body.dataset.state = next;
-  $('status').textContent = status ?? STATUS[next];
-  $('hint').textContent = hint || (next === 'listening' ? voiceNote() : '');
+  const after = ['thinking', 'speaking', 'done', 'failed'].includes(next);
+  $('translate').hidden = !(next === 'listening' || next === 'failed');
+  $('more').hidden = !after;
+  // While listening it keeps its place even when not needed yet, so that the
+  // Translate button never moves.
+  $('again').hidden = !(after || next === 'listening');
+  $('again').classList.toggle('unneeded', next === 'listening' && !hasSpeech());
+  $('mute').hidden = next !== 'listening';
+  next === 'failed' ? label('translate', 'Try again', 'Intentar otra vez') : label('translate', 'Translate', 'Traducir');
+  next === 'done' ? label('again', 'New message', 'Mensaje nuevo') : label('again', 'Start over', 'Empezar de nuevo');
+  $('status').textContent = twoLines(status ?? STATUS[next]);
+  $('hint').textContent = twoLines(hint || (next === 'listening' ? voiceNote() : ''));
   $('orb').style.setProperty('--level', 1);
   document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.body).getPropertyValue('--bg').trim();
 }
 
 function voiceNote() {
-  if (voice.state === 'downloading') return voice.progress ? `Getting the voice, one time only: ${voice.progress}%` : '';
-  return voice.state === 'failed' ? 'The voice could not load. Using the phone’s voice.' : '';
+  if (voice.state === 'downloading') return voice.progress ? `Getting the voice, one time only · Descargando la voz, solo una vez: ${voice.progress}%` : '';
+  return voice.state === 'failed' ? 'Using the phone’s own voice · Usando la voz del teléfono' : '';
 }
-voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hint').textContent = voiceNote(); };
+voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hint').textContent = twoLines(voiceNote()); };
 
-function listen(status, hint) {
-  detector?.release();
-  show('listening', status || (muted ? 'Muted · Silenciado' : undefined), hint);
-}
+// Go on listening; what has been said so far stays.
+function listen(hint) { show('listening', muted ? 'Muted · En silencio' : undefined, hint); }
+const hasSpeech = () => segs.length > 0 || !!ahead || !!detector?.talking;
 
 // ---------- Microphone ----------
 async function open() {
@@ -59,36 +72,30 @@ async function open() {
     // Allowed without a tap while the mic is live; never wait forever for it.
     await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 1500))]);
     if (run !== session) return giveBack();
-    if (ctx.state !== 'running') { close(); return show('stopped', 'Tap to start · Toca para empezar'); }
+    if (ctx.state !== 'running') { close(); return show('stopped'); }
     if (!stream) return;
 
     detector = new Detector(ctx.sampleRate, handlers);
-    echo = new Echo(ctx.sampleRate, savedEcho());
-    const node = new AudioWorkletNode(ctx, 'mic', { numberOfInputs: 2, numberOfOutputs: 0 });
-    output(ctx).connect(node, 0, 1);
-    node.port.onmessage = ({ data: { mic, own } }) => {
+    const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 });
+    node.port.onmessage = ({ data }) => {
       heardMic = performance.now();
-      alive ||= mic.some(v => v !== 0);
-      if (muted || document.hidden) return;
-      if (!['listening', 'thinking', 'speaking'].includes(state)) return;
-      let rms = 0;
-      for (const v of mic) rms += v * v;
-      rms = Math.sqrt(rms / mic.length);
-      const person = echo.push(mic, own, rms, !detector.talking);
-      detector.push(mic, deviceTalking ? 0 : person);
-      if (state === 'listening') $('orb').style.setProperty('--level', 1 + Math.min(0.7, rms * 6));
+      alive ||= data.some(v => v !== 0);
+      // Only while listening, and not the last bit of the app's own voice.
+      if (state !== 'listening' || document.hidden || performance.now() < deafUntil) return;
+      const rms = detector.push(muted ? new Float32Array(data.length) : data);
+      $('orb').style.setProperty('--level', 1 + Math.min(0.7, rms * 6));
     };
     source = ctx.createMediaStreamSource(stream);
     source.connect(node);
     heardMic = opened = performance.now(); alive = false;
-    stream.getAudioTracks()[0].onended = () => { sleep(); wakeUp(); }; // a phone call, for example
-    listen();
+    stream.getAudioTracks()[0].onended = () => { sleep(true); wakeUp(); }; // a phone call, for example
+    listen(segs.length ? 'What you said is still here · Se guardó lo que dijo' : '');
     navigator.wakeLock?.request('screen').then(w => { wake = w; }, () => {});
   } catch (e) {
     if (run !== session) return giveBack(); // left the app meanwhile
     close();
-    if (e.name === 'NotAllowedError') show('stopped', 'Microphone is off', 'Allow the microphone for this app, then tap.');
-    else show('stopped', 'Could not open the microphone', 'Tap to try again.');
+    if (e.name === 'NotAllowedError') show('stopped', 'Microphone is off · Micrófono apagado', 'Allow the microphone, then tap here · Permita el micrófono y toque aquí');
+    else show('stopped', 'Could not open the microphone · No se pudo abrir el micrófono', 'Tap to try again · Toque para intentar otra vez');
   } finally { opening = false; }
 }
 
@@ -97,8 +104,8 @@ function stopTurn() {
   window.speechSynthesis?.cancel();
 }
 
-function close() {
-  stopTurn();
+function close(keep) {
+  if (!keep) stopTurn();
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
   source?.disconnect(); wake?.release().catch(() => {});
   stream = source = wake = null;
@@ -109,8 +116,10 @@ function close() {
 // while they are still talking, so the start is ready the moment they stop.
 // A stretch is settled once it is long enough and ended in a real pause, so that
 // sentences are rarely split.
-const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quietMs >= 500);
-let segs = [], ahead = null, current = null;
+const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quietMs >= 500) || (seg.seconds >= 2 && quietMs >= 2500);
+let segs = [], ahead = null; // said so far: stretches that are settled, and the latest one
+let current = null; // the turn being translated or shown: { ctrl, list }
+let deafUntil = 0;
 
 // Google allows so many requests a minute. Starting early at every little pause
 // would use them up in a long talk, so from a certain point only pieces that will
@@ -128,9 +137,9 @@ function spokenSeconds(samples) {
 
 function begin(samples, before) {
   asks.push(performance.now());
-  const own = cutOff;
+  const rate = ctx.sampleRate;
   const ctrl = new AbortController(), { signal } = ctrl;
-  const seg = { samples, seconds: samples.length / ctx.sampleRate, speech: null, data: null, drop(redo) { ctrl.abort(); seg.speech?.stop(redo); seg.speech = null; } };
+  const seg = { samples, seconds: samples.length / ctx.sampleRate, failed: false, speech: null, data: null, drop(redo) { ctrl.abort(); seg.speech?.stop(redo); seg.speech = null; } };
   const asked = performance.now();
   let said = '';
   const speak = (language, text) => {
@@ -143,12 +152,12 @@ function begin(samples, before) {
   const context = known.length ? { heard: known.map(d => d.heard).join(' '), translation: known.map(d => d.translation).join(' ') } : null;
   // Voice the first sentence before the rest is known. Numbers wait for their
   // spelled-out form.
-  const ask = (list = models) => translate(key, list, samples, ctx.sampleRate, signal, (language, text) => {
+  const ask = (list = models) => translate(key, list, samples, rate, signal, (language, text) => {
     if (said || !/[.!?]\s+\S/.test(text)) return;
     const [first, next] = sentences(text);
     if (!next || /[\d$€%°&+=@/]/.test(first)) return;
     said = first; speak(language, first);
-  }, context, own);
+  }, context);
   // Every piece matters: keep trying, waiting for the limit to pass if need be.
   const insist = async () => {
     const until = performance.now() + 75000;
@@ -156,7 +165,7 @@ function begin(samples, before) {
       try { return await ask(); } catch (e) {
         const wait = Math.max(pause, e.status === 429 ? e.wait || 0 : 0);
         if (signal.aborted || e.badKey || performance.now() + wait > until || (e.status !== 429 && navigator.onLine && ++bad > 2)) throw e;
-        if (current?.list.includes(seg) && state === 'thinking') $('hint').textContent = e.status === 429 ? 'Waiting for Google’s limit…' : 'Trying again…';
+        if (current?.list.includes(seg) && state === 'thinking') $('hint').textContent = twoLines(e.status === 429 ? 'Waiting for Google’s limit… · Esperando el límite de Google…' : 'Trying again… · Intentando otra vez…');
         await new Promise(r => setTimeout(r, wait));
         if (signal.aborted) throw e;
       }
@@ -179,47 +188,17 @@ function begin(samples, before) {
     seg.data = { language: r.language, to: r.language === 'en' ? 'es' : 'en', text, translation: r.translation.trim(), heard: (r.transcript || '').trim() };
     return seg.data;
   });
-  seg.result.catch(() => {}); // handled in turn(), or irrelevant once dropped
+  seg.result.catch(() => { seg.failed = true; }); // handled in turn(), or irrelevant once dropped
   return seg;
-}
-
-// The mic stays on while the app talks, so it can tell when someone keeps going.
-// How this phone's speaker sounds in its own mic is remembered between visits.
-let echo, last = null, cutOff = '', deviceTalking = false;
-function savedEcho() { try { return JSON.parse(store.get('speaker')); } catch { return null; } }
-function learned() {
-  echo.extra = Math.max(0, echo.extra - 1);
-  const s = echo.save();
-  if (s) store.set('speaker', JSON.stringify(s));
-}
-const words = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean);
-// Was the app interrupted by nothing, or by its own voice?
-async function falseAlarm(list) {
-  const fresh = list.filter(s => !last.list.includes(s));
-  if (!last.list.every(s => s.data) || fresh.length !== 1) return false;
-  let now;
-  try { now = words((await fresh[0].result)?.heard || ''); } catch { return false; }
-  // If the last piece was redone with more sound, only what was added counts.
-  const before = last.list.filter(s => !list.includes(s)).flatMap(s => words(s.data.heard));
-  const added = now.slice(before.length);
-  return !added.length || ` ${words(last.text).join(' ')} `.includes(` ${added.join(' ')} `);
 }
 
 function dropAhead() { ahead?.drop(); ahead = null; }
 
-let continuing = false;
 const handlers = {
-  start(continued) {
+  start() {
     warm(key);
-    continuing = continued;
-    cutOff = continued && last ? last.text : '';
-    if (continued && current) {
-      // Still talking: go quiet, and wait for them to finish.
-      const { ctrl, list } = current;
-      current = null; ctrl.abort(); show('listening');
-      segs = list.slice(0, -1); ahead = list.at(-1);
-    } else segs = [];
-    clearWords(); $('hint').textContent = ''; $('status').textContent = STATUS.listening;
+    if (!segs.length) clearWords();
+    $('hint').textContent = ''; $('again').classList.remove('unneeded');
   },
   pause(samples) { if (samples.length / ctx.sampleRate >= 10 || !busy()) ahead = begin(samples, segs); },
   keep(quietMs) {
@@ -227,9 +206,39 @@ const handlers = {
     ahead?.drop(true); ahead = null; // it will be redone with what comes next
     return false;
   },
-  end(samples) { const seg = ahead || begin(samples, segs); ahead = null; turn([...segs, seg]); },
-  cancel() { dropAhead(); if (segs.length) turn([...segs]); return segs.length > 0; },
 };
+
+// The three buttons.
+function translateNow() {
+  if (state === 'failed') { // only what is missing is asked for again
+    const { list } = current;
+    for (const [i, s] of list.entries()) if (s.failed) list[i] = begin(s.samples, list.slice(0, i));
+    return turn(list);
+  }
+  if (state !== 'listening') return;
+  const samples = detector.take(), list = [...segs];
+  if (ahead) list.push(ahead); else if (samples) list.push(begin(samples, segs));
+  segs = []; ahead = null;
+  setMuted(false);
+  if (list.length) turn(list); else listen('Say something first · Primero diga algo');
+}
+function keepTalking() {
+  if (!current) return;
+  const { ctrl, list } = current;
+  current = null; ctrl.abort();
+  segs = [...list];
+  // The last stretch may have been cut off mid-sentence: it can still grow.
+  if (detector.held) { ahead = segs.pop(); if (ahead.failed) ahead = null; }
+  detector.resume();
+  deafUntil = performance.now() + 300;
+  listen('Go on, then press Translate · Siga y luego toque Traducir');
+}
+function startOver() {
+  stopTurn(); clearWords();
+  detector?.reset();
+  deafUntil = performance.now() + 300;
+  if (stream) listen(); else { sleep(); wakeUp(); }
+}
 
 function clearWords() { $('translation').textContent = $('heard').textContent = ''; $('words').classList.remove('long'); $('words').hidden = true; }
 const shownPart = () => $('translation').textContent.length > 0;
@@ -248,8 +257,8 @@ function showWords(seg) {
   $('fromname').textContent = name[data.language]; $('toname').textContent = name[data.to];
   $('words').hidden = false;
   seg.spans = [add($('heard'), data.heard), add($('translation'), data.translation)];
-  $('words').classList.toggle('long', $('translation').textContent.length > 110);
-  if (state !== 'speaking') show('speaking', 'Speaking · Hablando', 'Tap to skip · Toca para saltar');
+  $('words').classList.toggle('long', Math.max($('translation').textContent.length, $('heard').textContent.length) > 110);
+  if (state === 'thinking') show('speaking');
 }
 // In a long translation, scroll along to what is being said.
 function follow(seg) {
@@ -262,27 +271,14 @@ function follow(seg) {
 // Shown on the Voice screen, to tell which part is slow on a given phone.
 function timing(total, list) {
   const s = ms => (ms / 1000).toFixed(1), seg = list[0];
-  store.set('timing', `Last translation: voice began ${s(total)} s after talking stopped. Google took ${s(seg.google)} s (${(seg.model || '?').replace('gemini-', '')}).`);
+  store.set('timing', `Last translation: voice began ${s(total)} s after Translate was pressed. Google took ${s(seg.google)} s (${(seg.model || '?').replace('gemini-', '')}).`);
 }
 
 async function turn(list) {
-  const ctrl = new AbortController(), { signal } = ctrl, mine = current = { ctrl, list };
-  const continued = continuing, stopped = performance.now() - (muted ? 0 : detector.wait); continuing = false;
+  const ctrl = new AbortController(), { signal } = ctrl, mine = current = { ctrl, list }, pressed = performance.now();
   show('thinking');
   let status, hint, failure;
   try {
-    // Was that a false alarm, with nobody saying anything more? Then be more careful
-    // for a while, and say it all again.
-    if (continued && last) {
-      const nothing = await falseAlarm(list);
-      if (signal.aborted) return;
-      if (nothing) {
-        echo.extra = Math.min(9, echo.extra + 3);
-        list.filter(s => !last.list.includes(s)).forEach(s => s.drop());
-        list.splice(0, list.length, ...last.list);
-      }
-    }
-    last = null;
     clearWords();
     // All the words appear at the moment the voice starts; any still being
     // translated are added as soon as they are known.
@@ -299,28 +295,26 @@ async function turn(list) {
       try { data = await list[i].result; } catch (e) { failure = e; }
       if (signal.aborted || !data) return null;
       heard.push(data);
-      last = { to: data.to, text: heard.map(d => d.text).join(' '), heard: heard.map(d => d.heard).join(' '), list: [...list] };
       return list[i];
     }, signal, i => {
       if (signal.aborted) return;
-      if (!begun) { begun = true; timing(performance.now() - stopped, list); }
+      if (!begun) { begun = true; timing(performance.now() - pressed, list); }
       reveal(); follow(list[i]);
     });
     if (signal.aborted) return;
     begun = true; reveal();
     if (failure) throw failure;
-    if (!heard.length) status = "Didn't catch that · No entendí";
-    else if (spoken) learned();
-    else hint = 'Tap the screen once to turn on the voice.';
+    if (!heard.length) { startOver(); return listen('Didn’t catch that, say it again · No entendí, repita por favor'); }
+    if (!spoken) hint = 'No sound? Press New message and try again · ¿Sin sonido? Toque Mensaje nuevo e intente otra vez';
   } catch (e) {
     if (signal.aborted) return;
-    if (e.badKey) { close(); return setup('Google did not accept that key. Check it and try again.'); }
-    status = e.status === 429 ? 'Google’s usage limit was reached' : shownPart() ? 'Part of it is missing' : navigator.onLine ? 'Translation failed' : 'No internet connection';
-    hint = e.status === 429 ? 'Try again in a while.' : 'Please say it again.';
+    if (e.badKey) { close(); return setup('Google did not accept that key · Google no aceptó esa clave'); }
+    status = e.status === 429 ? 'Google’s usage limit was reached · Se alcanzó el límite de Google'
+      : !navigator.onLine ? 'No internet connection · Sin conexión a internet'
+      : shownPart() ? 'Part of it is missing · Falta una parte' : 'Translation failed · No se pudo traducir';
+    hint = 'Nothing you said is lost · No se perdió nada de lo que dijo';
   }
-  if (current !== mine) return;
-  current = null;
-  listen(status, hint);
+  if (current === mine) show(failure || status ? 'failed' : 'done', status, hint);
 }
 
 // ---------- Voice ----------
@@ -341,7 +335,7 @@ async function say(next, signal, onstart) {
   let heard = true; // the phone's own voice, only until the real one has downloaded
   for (let i = 0, seg; !signal.aborted && (seg = await next(i)) !== undefined; i++) {
     if (seg) onstart(i);
-    if (seg) { deviceTalking = true; heard = await sayOnDevice(seg.data.text, seg.data.to, signal); deviceTalking = false; }
+    if (seg) heard = await sayOnDevice(seg.data.text, seg.data.to, signal);
   }
   return heard;
 }
@@ -380,33 +374,37 @@ document.addEventListener('click', () => {
   if (state !== 'speaking') speechSynthesis.speak(new SpeechSynthesisUtterance('')); // unlocks the voice on iPhone
 }, true);
 
-// Mute: whatever was just said is translated right away, and nothing else is
-// heard until the button is pressed again.
+// Mute: a break in listening. What was said so far is kept.
 function setMuted(on) {
   muted = on;
-  $('mute').setAttribute('aria-pressed', muted);
-  $('mute').querySelector('span').textContent = muted ? 'Unmute' : 'Mute';
-  document.body.classList.toggle('muted', muted);
+  $('mute').setAttribute('aria-pressed', on);
+  on ? label('mute', 'Unmute', 'Activar') : label('mute', 'Mute', 'Silenciar');
+  document.body.classList.toggle('muted', on);
 }
-$('mute').onclick = e => {
-  e.stopPropagation();
-  setMuted(!muted);
-  if (state !== 'listening') return;
-  if (muted && detector.talking) detector.finish();
-  if (state === 'listening') { if (!muted) detector.reset(); listen(); }
-};
+$('mute').onclick = () => { setMuted(!muted); listen(); };
 
-$('app').addEventListener('click', () => {
-  if (state === 'stopped') { ctx?.resume(); open(); }
-  else if (state === 'listening' && !muted) detector.finish(); // done talking: don't wait for the silence
-  else if (state === 'speaking') { const c = current; current = null; c?.ctrl.abort(); c?.list.forEach(s => s.drop()); listen(); }
-});
+// A second tap on the same spot right after a press must not hit the next button.
+let pressedAt = 0;
+for (const [id, act] of [['translate', translateNow], ['more', keepTalking], ['again', startOver]]) {
+  $(id).onclick = () => {
+    if (performance.now() - pressedAt < 500) return;
+    pressedAt = performance.now();
+    act();
+  };
+}
+$('app').addEventListener('click', () => { if (state === 'stopped') { ctx?.resume(); open(); } });
 
 // Leaving the app stops the mic completely. Coming back starts everything afresh:
 // after an interruption, an iPhone's old mic and audio often stay silent for good.
-function sleep() {
+// keep: only the mic is being restarted, so hold on to what was said.
+function sleep(keep) {
   session++;
-  close();
+  if (keep && state === 'listening') {
+    const samples = detector?.take();
+    if (ahead) segs.push(ahead); else if (samples) segs.push(begin(samples, segs));
+    ahead = null;
+  }
+  close(keep);
   ctx?.close().catch(() => {}); ctx = null;
 }
 let waking;
@@ -425,13 +423,23 @@ setInterval(() => {
   const now = performance.now(), silent = now - heardMic > 2500, zeros = !alive && !muted && now - opened > 3000;
   if (alive && !silent) restarts = 0;
   if (!silent && !zeros) return;
-  if (restarts++ < 2) { sleep(); wakeUp(); }
-  else if (silent) { sleep(); show('stopped', 'Tap to start · Toca para empezar'); }
+  if (restarts++ < 2) { sleep(true); wakeUp(); }
+  else if (silent) { sleep(true); show('stopped'); }
 }, 1000);
 addEventListener('pageshow', e => { if (e.persisted) { sleep(); wakeUp(); } });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) checkVoice();
-  if (document.hidden) { sleep(); setMuted(false); } else wakeUp();
+  if (document.hidden) {
+    // Whatever was said and not yet fully translated is still there on return.
+    if (['thinking', 'speaking', 'failed'].includes(state) && current) {
+      const { ctrl, list } = current;
+      current = null; ctrl.abort();
+      segs = list.map((s, i) => s.failed ? begin(s.samples, list.slice(0, i)) : s);
+      state = 'listening'; detector.reset();
+    }
+    sleep(state === 'listening' && hasSpeech());
+    clearWords(); setMuted(false);
+  } else wakeUp();
 });
 
 // ---------- Settings: voice and key ----------
@@ -443,7 +451,7 @@ function setup(message = '') {
   const status = { ready: `ready, speed ${voiceCost().toFixed(2)}, ${voice.threads} core${voice.threads > 1 ? 's' : ''}`, downloading: `still downloading, ${voice.progress}%`, building: 'starting up', failed: 'could not load' };
   $('speed').textContent = `Speed check. Voice: ${status[voice.state] || voice.state}. ${store.get('timing')}`;
 }
-$('keybtn').onclick = () => { close(); show('stopped'); setup(); };
+$('keybtn').onclick = () => { close(); clearWords(); show('stopped'); setup(); };
 
 voice.id = VOICES.some(([id]) => String(id) === store.get('voice')) ? +store.get('voice') : VOICES[0][0];
 let sample;
@@ -455,7 +463,7 @@ for (const [id, name] of VOICES) {
     for (const o of $('voices').children) o.setAttribute('aria-pressed', o === b);
     sample?.abort(); sample = new AbortController();
     ctx ||= new AudioContext(); ctx.resume();
-    if (voice.state !== 'ready') { $('voicenote').textContent = voice.state === 'failed' ? 'The voice could not load on this phone.' : 'The voice is still loading. Try again in a moment.'; return; }
+    if (voice.state !== 'ready') { $('voicenote').textContent = voice.state === 'failed' ? 'The voice could not load on this phone · No se pudo cargar la voz en este teléfono' : 'The voice is still loading, try again in a moment · La voz se está cargando, intente en un momento'; return; }
     $('voicenote').textContent = '';
     const { signal } = sample;
     const es = prepare('es'), en = prepare('en');
@@ -473,7 +481,7 @@ $('setup').onsubmit = async e => {
     return open();
   }
   const next = $('key').value.trim() || key, button = e.target.querySelector('#go');
-  button.disabled = true; $('keyerr').textContent = 'Checking…';
+  button.disabled = true; $('keyerr').textContent = 'Checking… · Comprobando…';
   try {
     models = await findModels(next);
     key = next; store.set('key', key); store.set('models', models.join());
@@ -481,7 +489,7 @@ $('setup').onsubmit = async e => {
     $('setup').hidden = true; $('app').hidden = $('keybtn').hidden = false;
     open();
   } catch (err) {
-    $('keyerr').textContent = err.badKey ? 'Google did not accept that key.' : 'Could not reach Google. Check your connection.';
+    $('keyerr').textContent = err.badKey ? 'Google did not accept that key · Google no aceptó esa clave' : 'Could not reach Google, check your connection · No se pudo conectar con Google, revise su conexión';
   } finally { button.disabled = false; }
 };
 

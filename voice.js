@@ -1,6 +1,6 @@
 // The app's voice. The work happens in voice-worker.js, off the main thread.
 // Female voices in the model (5-9 are male).
-export const VOICES = [[2, 'Clear and lively'], [4, 'Warm and gentle'], [0, 'Calm'], [3, 'Confident']];
+export const VOICES = [[2, 'Clear and lively · Clara y alegre'], [4, 'Warm and gentle · Cálida y suave'], [0, 'Calm · Tranquila'], [3, 'Confident · Segura']];
 const PAUSE = 0.2; // seconds between sentences
 const JOIN = 0.01; // overlap between two parts of one sentence
 const LOUDNESS = { 0: 1.6, 2: 1.65, 3: 1.85, 4: 2.3 }; // evens out the voices
@@ -119,19 +119,11 @@ export function prepare(lang) {
   return job;
 }
 
-// Everything the voice says goes through here, so the app can tell itself apart
-// from a person.
-export function output(ctx) {
-  if (voice.out?.context !== ctx) { voice.out = ctx.createGain(); voice.out.connect(ctx.destination); }
-  return voice.out;
-}
-
 // Plays each job as soon as it has any sound. next(i) resolves to the i-th job,
 // null to skip it, or undefined at the end. Resolves true if anything was heard.
 export async function playAll(next, ctx, signal, onstart = () => {}) {
   const playing = new Set();
   let at = 0, pause = 0, begun = false, told = -1; // onstart(n) is called as job n is first heard
-  output(ctx);
   signal.addEventListener('abort', () => playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }));
   for (let n = 0; !signal.aborted; n++) {
     const job = await next(n);
@@ -162,7 +154,7 @@ export async function playAll(next, ctx, signal, onstart = () => {}) {
         if (told !== n) { told = n; setTimeout(onstart, Math.max(0, at - ctx.currentTime) * 1000, n); }
         const buf = ctx.createBuffer(1, samples.length, rate), s = ctx.createBufferSource(), gain = ctx.createGain();
         buf.copyToChannel(samples, 0);
-        s.buffer = buf; s.connect(gain).connect(voice.out);
+        s.buffer = buf; s.connect(gain).connect(ctx.destination);
         // Fades: no clicks at the ends, and a seamless join in the middle.
         const over = at + length, level = LOUDNESS[voice.id];
         gain.gain.setValueAtTime(0, at);

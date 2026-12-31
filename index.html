@@ -17,32 +17,35 @@
 </head>
 <body data-state="starting">
 <main id="app">
-  <p id="status" role="status">Starting…</p>
+  <p id="status" role="status">Starting… · Iniciando…</p>
   <div id="words" aria-live="polite" hidden>
     <section><h2 id="fromname"></h2><p id="heard"></p></section>
     <section><h2 id="toname"></h2><p id="translation"></p></section>
   </div>
   <div id="orb" aria-hidden="true"><i></i></div>
   <p id="hint"></p>
-  <button id="mute" type="button" aria-pressed="false">
-    <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path class="slash" d="M4 4l16 16"/></svg>
-    <span>Mute</span>
-  </button>
+  <div id="buttons">
+    <button id="translate" type="button" hidden><b>Translate</b><span lang="es">Traducir</span></button>
+    <button id="more" type="button" hidden><b>Keep talking</b><span lang="es">Seguir hablando</span></button>
+    <button id="again" type="button" hidden><b>Start over</b><span lang="es">Empezar de nuevo</span></button>
+  </div>
 </main>
-<button id="keybtn" type="button">Voice</button>
+<button id="mute" type="button" aria-pressed="false" hidden><b>Mute</b><span lang="es">Silenciar</span></button>
+<button id="keybtn" type="button"><b>Voice</b><span lang="es">Voz</span></button>
 
 <form id="setup" hidden>
-  <h1 class="first">One-time setup</h1>
-  <h1 class="later">Pick a voice</h1>
-  <p class="later">Tap one to hear it.</p>
+  <h1 class="first">One-time setup<br><span lang="es">Configuración única</span></h1>
+  <h1 class="later">Pick a voice<br><span lang="es">Elija una voz</span></h1>
+  <p class="later">Tap one to hear it.<br><span lang="es">Toque una para escucharla.</span></p>
   <div id="voices" class="later"></div>
   <p id="voicenote" class="later" role="status"></p>
   <p class="first">This app uses Google Gemini to understand and translate speech. It needs a free key, which stays on this phone. The voice (145 MB) downloads once, so use Wi-Fi the first time.</p>
-  <p class="first"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key from Google</a>, copy it, then paste it here.</p>
-  <label for="key">Gemini key<span class="later"> (leave empty to keep yours)</span></label>
+  <p class="first" lang="es">Esta aplicación usa Google Gemini para entender y traducir. Necesita una clave gratis, que se queda en este teléfono. La voz (145 MB) se descarga una sola vez; use Wi-Fi la primera vez.</p>
+  <p class="first"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key from Google · Obtener una clave gratis de Google</a></p>
+  <label for="key">Paste your Gemini key · Pegue su clave de Gemini<span class="later"> (leave empty to keep yours · déjelo vacío para conservar la suya)</span></label>
   <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
   <p id="keyerr" role="alert"></p>
-  <button type="submit" id="go">Start</button>
+  <button type="submit" id="go">Start · Empezar</button>
   <p id="speed" class="later"></p>
 </form>
 <script type="module" src="app.js"></script>

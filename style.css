@@ -4,8 +4,8 @@ body{--bg:#ffc93c;--ink:#1d1606;color-scheme:light;background:var(--bg);color:va
   font:18px/1.45 ui-rounded,"SF Pro Rounded",system-ui,sans-serif;
   min-height:100dvh;-webkit-tap-highlight-color:transparent}
 /* Colour shows who the app is speaking to: red = Spanish, blue = English */
-body[data-state=speaking][data-to=es]{--bg:#c8321a;--ink:#fff}
-body[data-state=speaking][data-to=en]{--bg:#1746b8;--ink:#fff}
+body:is([data-state=speaking],[data-state=done],[data-state=failed])[data-to=es]{--bg:#c8321a;--ink:#fff}
+body:is([data-state=speaking],[data-state=done],[data-state=failed])[data-to=en]{--bg:#1746b8;--ink:#fff}
 body[data-state=stopped]{--bg:#e6e1d6}
 #app{height:100dvh;display:flex;flex-direction:column;align-items:center;gap:20px;text-align:center;
   padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);
@@ -44,10 +44,22 @@ body[data-state=stopped]{--bg:#e6e1d6}
 #setup #voices button[aria-pressed=true]{background:var(--ink);color:#fff}
 #words.long p{font-size:clamp(19px,5.2vw,30px);line-height:1.28}
 #speed{font-size:15px}
-#mute{display:flex;align-items:center;justify-content:center;gap:10px;flex:none;min-width:180px;min-height:60px;padding:0 28px;border:3px solid var(--ink);border-radius:30px;background:none;color:var(--ink);font:inherit;font-size:20px;font-weight:700}
-#mute .slash{display:none}
+#buttons{flex:none;width:100%;max-width:560px;display:flex;flex-wrap:wrap;gap:12px}
+#buttons button{flex:1 1 0;min-width:130px;min-height:76px;padding:10px 8px;border:3px solid var(--ink);border-radius:22px;background:none;color:var(--ink);
+  font:inherit;line-height:1.2;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;touch-action:manipulation}
+#buttons b{font-size:20px}#buttons span{font-size:15.5px}
+#buttons #translate{flex-basis:100%;min-height:104px;background:var(--ink);color:var(--bg)}
+#buttons #translate b{font-size:30px}#buttons #translate span{font-size:23px}
+[data-state=listening] #again{min-height:60px;border-color:transparent}
+#mute,#keybtn{position:fixed;top:calc(env(safe-area-inset-top) + 10px);min-width:64px;min-height:48px;padding:4px 10px;border:0;border-radius:14px;
+  background:none;color:var(--ink);font:inherit;font-size:14px;line-height:1.2;opacity:1;display:flex;flex-direction:column;align-items:center;justify-content:center;touch-action:manipulation}
+#mute{left:8px}#keybtn{right:8px}
 #mute[aria-pressed=true]{background:var(--ink);color:var(--bg)}
-#mute[aria-pressed=true] .slash{display:inline}
 .muted[data-state=listening]{--bg:#e6e1d6}
 .muted[data-state=listening] #orb i{background:none;border:6px solid var(--ink)}
-#app{gap:14px}#orb{height:112px}
+#app{gap:14px;cursor:default}#orb{height:112px}
+#status{max-width:calc(100% - 130px);min-height:52px;line-height:1.25}
+#setup h1 span{font-size:26px;font-weight:600}
+#status,#hint{white-space:pre-line}#hint{line-height:1.3}
+.unneeded{visibility:hidden}
+[data-state=done] #orb,[data-state=failed] #orb{display:none}
