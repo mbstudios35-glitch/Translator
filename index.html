@@ -18,9 +18,9 @@
 <body data-state="starting">
 <main id="app">
   <p id="status" role="status">Starting…</p>
-  <div id="words" aria-live="polite">
-    <p id="translation"></p>
-    <p id="heard"></p>
+  <div id="words" aria-live="polite" hidden>
+    <section><h2 id="fromname"></h2><p id="heard"></p></section>
+    <section><h2 id="toname"></h2><p id="translation"></p></section>
   </div>
   <div id="orb" aria-hidden="true"><i></i></div>
   <p id="hint"></p>

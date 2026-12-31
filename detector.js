@@ -1,7 +1,7 @@
 // Decides when someone is talking and when they have finished.
-export const SILENCE_MS = 800;    // quiet needed before the translation is spoken
-export const HEADSTART_MS = 350;  // quiet after which translation starts in the background
-export const LONG_SILENCE_MS = 1100; // the same, once someone has talked for a while: they pause longer
+export const SILENCE_MS = 600;    // quiet needed before the translation is spoken
+export const HEADSTART_MS = 300;  // quiet after which translation starts in the background
+export const LONG_SILENCE_MS = 900; // the same, once someone has talked for a while: they pause longer
 const LONG_TURN_MS = 8000;
 const START_MS = 60, BUTT_IN_MS = 160, MIN_VOICED_MS = 250, PREROLL_MS = 400, MAX_MS = 120000, FLOOR_MS = 4000;
 

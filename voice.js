@@ -54,37 +54,68 @@ export function loadVoice(threads = CORES) {
   worker.postMessage({ load: true, voice: voice.id, threads });
 }
 
+// One phrase of speech, made in the background. Phrases are remembered, so when a
+// translation is redone with more words, what was already made is ready at once.
+const made = new Map();
+function phrase(text, lang, first) {
+  const key = `${voice.id}|${lang}|${text}`;
+  let p = made.get(key);
+  if (!p) {
+    const id = nextId++, n = steps(first);
+    p = { key, id, chars: text.length, parts: [], done: false, users: 0, wake() {} };
+    jobs.set(id, m => {
+      if (m.error) p.done = p.failed = true;
+      else { m.at = performance.now(); p.parts.push(m); p.done = m.last; }
+      if (m.last) cost = cost * 0.7 + m.cost * 5 / n * 0.3;
+      if (p.done) jobs.delete(id);
+      if (p.failed) made.delete(key);
+      p.wake();
+    });
+    worker.postMessage({ id, text, lang, voice: voice.id, steps: n });
+    made.set(key, p);
+    for (const old of made.values()) { if (made.size <= 40) break; if (old.done || !old.users) made.delete(old.key); }
+  }
+  p.users++;
+  return p;
+}
+function letGo(p, keep) {
+  if (--p.users > 0 || p.done || keep) return;
+  worker?.postMessage({ stop: p.id });
+  jobs.delete(p.id); made.delete(p.key);
+  p.done = p.failed = true; p.wake();
+}
+
+// Where a long opening sentence can be made in two, to be heard sooner: the comma
+// or joining word that gives the earliest start without a gap later on.
+function openingCut(whole) {
+  if (whole.length <= 24) return 0;
+  const begins = a => a * cost + Math.max(0, (whole.length - a) * cost * 1.1 - a);
+  const fits = a => a >= 10 && whole.length - a >= 10;
+  const pick = list => list.filter(fits).sort((a, b) => begins(a) - begins(b))[0];
+  const comma = pick([...whole.matchAll(/[,;:](?=\s)/g)].map(m => m.index + 1));
+  if (comma && begins(comma) < whole.length * cost * 0.8) return comma;
+  const word = pick([...whole.matchAll(/\s(?=(?:pero|porque|cuando|para que|y|and|but|because|when|so)\s)/gi)].map(m => m.index));
+  return word && begins(word) < whole.length * cost * 0.65 ? word : 0;
+}
+
 // Speech for one stretch of translation. add() starts making it at once, long
 // before it is needed; playAll() plays any number of stretches as one.
 export function prepare(lang) {
-  const id = nextId++, parts = [], pieces = [], clauses = new Set(), level = LOUDNESS[voice.id];
-  const job = { parts, level, wake() {}, complete: () => job.stopped || !job.left, left: 0, chars: [], stopped: false, add, stop };
-  jobs.set(id, m => {
-    if (m.error) { stop(); return; }
-    m.at = performance.now(); m.clause = clauses.has(m.piece); parts.push(m);
-    if (m.last) {
-      cost = cost * 0.7 + m.cost * 5 / pieces[m.piece] * 0.3;
-      if (!--job.left) jobs.delete(id);
-    }
-    job.wake();
-  });
+  const job = { list: [], add, stop };
   function add(text) {
-    const list = sentences(text);
-    // A long opening sentence is made in two phrases, to be heard sooner. Of its
-    // commas, take the one that gives the earliest start without a gap later on.
-    if (!pieces.length && list[0]?.length > 45) {
-      const whole = list[0], begins = a => a * cost + Math.max(0, (whole.length - a) * cost * 1.1 - a);
-      const commas = [...whole.matchAll(/[,;:](?=\s)/g)].map(m => m.index + 1).filter(a => a >= 14 && whole.length - a >= 14);
-      const best = commas.sort((a, b) => begins(a) - begins(b))[0];
-      if (best && begins(best) < whole.length * cost * 0.8) { clauses.add(0); list.splice(0, 1, whole.slice(0, best), whole.slice(best).trim()); }
+    const list = sentences(text), cut = job.list.length ? 0 : openingCut(list[0] || '');
+    if (cut) {
+      const a = list[0].slice(0, cut).trim(), b = list[0].slice(cut).trim();
+      list.splice(0, 1, /[,;:]$/.test(a) ? a : a + ',', b);
     }
-    for (const piece of list) {
-      const n = steps(!pieces.length);
-      worker.postMessage({ id, piece: pieces.length, text: piece, lang, voice: voice.id, steps: n });
-      pieces.push(n); job.chars.push(piece.length); job.left++; jobs.has(id) || jobs.set(id, () => {});
-    }
+    for (const text of list) job.list.push({ text, clause: !!cut && !job.list.length, p: phrase(text, lang, !job.list.length) });
   }
-  function stop() { worker?.postMessage({ stop: id }); job.stopped = true; jobs.delete(id); job.wake(); }
+  // keepFirst: this is about to be redone with more words, and a finished first
+  // sentence will most likely be the same again.
+  function stop(keepFirst) {
+    job.list.forEach((item, i) => letGo(item.p, keepFirst === true && i === 0 && job.list.length > 1));
+    job.list = [];
+  }
   return job;
 }
 
@@ -93,51 +124,62 @@ export function prepare(lang) {
 export async function playAll(next, ctx, signal, onstart = () => {}) {
   const playing = new Set();
   let at = 0, pause = 0, begun = false;
-  if (!voice.out) { voice.out = ctx.createAnalyser(); voice.out.fftSize = 2048; voice.out.connect(ctx.destination); }
+  if (voice.out?.context !== ctx) { voice.out = ctx.createAnalyser(); voice.out.fftSize = 2048; voice.out.connect(ctx.destination); }
   signal.addEventListener('abort', () => playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }));
   for (let n = 0; !signal.aborted; n++) {
     const job = await next(n);
     if (job === undefined) break;
-    if (!job) continue;
-    for (let i = 0; !signal.aborted;) {
-      if (i >= job.parts.length) {
-        if (job.complete()) break;
-        await new Promise(r => { job.wake = r; signal.addEventListener('abort', r, { once: true }); });
-        continue;
-      }
-      const { samples, rate, last, rest, total, clause, at: made } = job.parts[i], starts = !i || job.parts[i - 1].last;
-      const length = samples.length / rate;
-      at = Math.max(at + (starts ? pause : -JOIN), ctx.currentTime + 0.02);
-      if (starts && !last && !job.parts[i + 1]) {
+    for (const [k, { p, clause }] of (job ? [...job.list] : []).entries()) {
+      for (let i = 0; !signal.aborted;) {
+        if (i >= p.parts.length) {
+          if (p.done) break;
+          await new Promise(r => { p.wake = r; signal.addEventListener('abort', r, { once: true }); });
+          continue;
+        }
+        const { samples, rate, last, rest, total, at: ready } = p.parts[i], length = samples.length / rate;
+        const since = (performance.now() - ready) / 1000;
+        at = Math.max(at + (i ? -JOIN : pause), ctx.currentTime + 0.02);
         // Never run dry in the middle of a sentence: start only when its second
         // part is sure to be ready in time.
-        const ready = ctx.currentTime + rest * 1.2 - (performance.now() - made) / 1000;
-        at = Math.max(at, ready - length + 0.03);
+        if (!i && !last && !p.parts[1]) at = Math.max(at, ctx.currentTime + rest * 1.2 - since - length + 0.03);
+        const after = job.list[k + 1]?.p;
+        if (!begun && after && !after.parts.length) {
+          // Hold the very start if that avoids a gap: briefly before a new sentence,
+          // and as long as it takes in the middle of one.
+          const need = rest + after.chars * total / p.chars * cost * 0.9 - (last ? since : 0);
+          at += Math.min(clause ? 9 : 0.4, Math.max(0, need - total));
+        }
+        i++;
+        pause = clause ? 0.06 : PAUSE; // only a breath in the middle of a sentence
+        if (!begun) { begun = true; setTimeout(onstart, Math.max(0, at - ctx.currentTime) * 1000); }
+        const buf = ctx.createBuffer(1, samples.length, rate), s = ctx.createBufferSource(), gain = ctx.createGain();
+        buf.copyToChannel(samples, 0);
+        s.buffer = buf; s.connect(gain).connect(voice.out);
+        // Fades: no clicks at the ends, and a seamless join in the middle.
+        const over = at + length, level = LOUDNESS[voice.id];
+        gain.gain.setValueAtTime(0, at);
+        gain.gain.linearRampToValueAtTime(level, at + JOIN);
+        gain.gain.setValueAtTime(level, over - JOIN);
+        gain.gain.linearRampToValueAtTime(0, over);
+        s.start(at); at = over;
+        s.onended = () => playing.delete(s);
+        playing.add(s);
       }
-      if (!begun && job.chars[1] && !job.parts.some(p => p.piece === 1)) {
-        // Hold the very start if that avoids a gap: briefly before a new sentence,
-        // and as long as it takes in the middle of one.
-        const need = rest + job.chars[1] * total / job.chars[0] * cost * 0.9 - (performance.now() - made) / 1000 * (last ? 1 : 0);
-        at += Math.min(clause ? 9 : 0.4, Math.max(0, need - total));
-      }
-      i++;
-      pause = clause ? 0.06 : PAUSE; // only a breath after a comma
-      if (!playing.size && !begun) { begun = true; setTimeout(onstart, Math.max(0, at - ctx.currentTime) * 1000); }
-      const buf = ctx.createBuffer(1, samples.length, rate), s = ctx.createBufferSource(), gain = ctx.createGain();
-      buf.copyToChannel(samples, 0);
-      s.buffer = buf; s.connect(gain).connect(voice.out);
-      // Fades: no clicks at the ends, and a seamless join in the middle.
-      const over = at + length;
-      gain.gain.setValueAtTime(0, at);
-      gain.gain.linearRampToValueAtTime(job.level, at + JOIN);
-      gain.gain.setValueAtTime(job.level, over - JOIN);
-      gain.gain.linearRampToValueAtTime(0, over);
-      s.start(at); at = over;
-      s.onended = () => playing.delete(s);
-      playing.add(s);
     }
   }
-  if (!at) return false;
+  if (!begun) return false;
   while (!signal.aborted && ctx.currentTime < at) await new Promise(r => setTimeout(r, 60));
   return true;
+}
+
+// After the phone has had the app asleep, make sure the voice is still alive.
+export function checkVoice() {
+  if (voice.state !== 'ready') return;
+  const dead = setTimeout(() => {
+    worker?.terminate(); worker = null; made.clear(); jobs.clear();
+    voice.ready = null; change('building');
+    loadVoice(1);
+  }, 6000);
+  jobs.set('ping', () => { clearTimeout(dead); jobs.delete('ping'); });
+  worker.postMessage({ ping: true });
 }

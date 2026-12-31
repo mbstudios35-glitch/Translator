@@ -132,6 +132,7 @@ function trim(wave, start, finish) {
 const stopped = new Set();
 let queue = Promise.resolve();
 onmessage = ({ data: m }) => {
+  if (m.ping) return postMessage({ id: 'ping' });
   if (m.stop) { stopped.add(m.stop); return; }
   queue = queue.then(async () => {
     try {

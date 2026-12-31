@@ -2,6 +2,7 @@ const API = 'https://generativelanguage.googleapis.com/v1beta/';
 // "latest" always points at Google's current model, so the app survives retirements.
 const FIRST = 'gemini-flash-lite-latest';
 const resting = new Map(); // model -> when to try it again
+const speed = new Map(); // model -> how long it has been taking, in ms
 
 const PROMPT = `You are a speech interpreter between English and Spanish. The audio is one turn of a live conversation.
 Decide which language is spoken. If English, translate it into natural, conversational Latin American Spanish. If Spanish, translate it into natural, conversational English.
@@ -56,7 +57,8 @@ export async function translate(key, models, samples, rate, signal, onPartial = 
     generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA },
   };
   const awake = models.filter(m => !(resting.get(m) > Date.now()));
-  const line = awake.length ? awake : models;
+  // The quickest first; ones not tried yet keep their place behind those.
+  const line = [...(awake.length ? awake : models)].sort((a, b) => (speed.get(a) ?? 1200) - (speed.get(b) ?? 1200));
   const all = new AbortController();
   const stop = () => all.abort();
   if (signal.aborted) stop();
@@ -68,11 +70,14 @@ export async function translate(key, models, samples, rate, signal, onPartial = 
       const start = () => {
         clearTimeout(slow);
         if (next >= line.length || all.signal.aborted) return;
-        const model = line[next++];
+        const model = line[next++], began = Date.now();
+        const took = () => speed.set(model, (speed.get(model) ?? Date.now() - began) * 0.6 + (Date.now() - began) * 0.4);
         running++;
         slow = setTimeout(start, SLOW_MS);
-        ask(model, key, body, all.signal, onPartial).then(resolve, e => {
+        ask(model, key, body, all.signal, onPartial).then(r => { took(); resolve(r); }, e => {
           running--;
+          if (all.signal.aborted && !signal.aborted) took(); // another model was quicker
+
           if (e.status === 429) resting.set(model, Date.now() + 60000);
           const retry = !(e instanceof ApiError) || [404, 429, 500, 503].includes(e.status);
           if (!retry || all.signal.aborted) return reject(e);

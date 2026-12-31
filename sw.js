@@ -1,5 +1,5 @@
 // Opens instantly from cache, then refreshes the cache for next time.
-const CACHE = 'habla-7';
+const CACHE = 'habla-8';
 const FILES = ['./', 'style.css', 'app.js', 'detector.js', 'gemini.js', 'voice.js', 'voice-worker.js', 'mic-worklet.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'voice/ort.wasm.min.mjs', 'voice/ort-wasm-simd-threaded.mjs', 'voice/ort-wasm-simd-threaded.wasm'];
 

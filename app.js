@@ -1,6 +1,6 @@
 import { Detector } from './detector.js';
 import { translate, warm, findModels, DEFAULT_MODELS } from './gemini.js';
-import { IPHONE, voice, VOICES, loadVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
+import { voice, VOICES, loadVoice, checkVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -10,7 +10,7 @@ const store = {
 
 let key = store.get('key'), models = store.get('models').split(',').filter(Boolean);
 if (!models.length) models = DEFAULT_MODELS;
-let state = 'starting', ctx, stream, source, detector, wake, opening = false, muted = false, heardMic = 0;
+let state = 'starting', ctx, stream, source, detector, wake, opening = false, muted = false, heardMic = 0, opened = 0, alive = false, session = 0;
 let deviceVoice = false; // phones only allow their built-in voice after a tap
 
 const STATUS = {
@@ -41,18 +41,23 @@ async function open() {
   if (!key) return setup();
   if (opening || stream) return;
   opening = true;
+  const run = session;
+  let mic;
+  const giveBack = () => { mic?.getTracks().forEach(t => t.stop()); if (stream === mic) stream = null; };
   show('starting');
   try {
     if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
-    stream = await navigator.mediaDevices.getUserMedia({
+    mic = await navigator.mediaDevices.getUserMedia({
       // Echo cancelling makes phones play everything at phone-call quality, so it stays off.
       audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false },
     });
-    if (document.hidden) return close();
+    if (run !== session || document.hidden) return giveBack();
+    stream = mic;
     ctx ||= new AudioContext();
     await (ctx.micReady ||= ctx.audioWorklet.addModule('mic-worklet.js'));
     // Allowed without a tap while the mic is live; never wait forever for it.
     await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 1500))]);
+    if (run !== session) return giveBack();
     if (ctx.state !== 'running') { close(); return show('stopped', 'Tap to start · Toca para empezar'); }
     if (!stream) return;
 
@@ -60,6 +65,7 @@ async function open() {
     const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 });
     node.port.onmessage = ({ data }) => {
       heardMic = performance.now();
+      alive ||= data.some(v => v !== 0);
       if (muted || document.hidden) return;
       if (!['listening', 'thinking', 'speaking'].includes(state)) return;
       const rms = detector.push(data, state === 'speaking' ? guard() : 0);
@@ -68,10 +74,12 @@ async function open() {
     };
     source = ctx.createMediaStreamSource(stream);
     source.connect(node);
-    stream.getAudioTracks()[0].onended = () => { close(); show('stopped', 'Tap to start · Toca para empezar'); };
+    heardMic = opened = performance.now(); alive = false;
+    stream.getAudioTracks()[0].onended = () => { sleep(); wakeUp(); }; // a phone call, for example
     listen();
     navigator.wakeLock?.request('screen').then(w => { wake = w; }, () => {});
   } catch (e) {
+    if (run !== session) return giveBack(); // left the app meanwhile
     close();
     if (e.name === 'NotAllowedError') show('stopped', 'Microphone is off', 'Allow the microphone for this app, then tap.');
     else show('stopped', 'Could not open the microphone', 'Tap to try again.');
@@ -95,12 +103,12 @@ function close() {
 // while they are still talking, so the start is ready the moment they stop.
 // A stretch is settled once it is long enough and ended in a real pause, so that
 // sentences are rarely split.
-const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quietMs >= 600);
+const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quietMs >= 500);
 let segs = [], ahead = null, current = null;
 
 function begin(samples, before) {
   const ctrl = new AbortController(), { signal } = ctrl;
-  const seg = { samples, seconds: samples.length / ctx.sampleRate, speech: null, data: null, drop() { ctrl.abort(); seg.speech?.stop(); } };
+  const seg = { samples, seconds: samples.length / ctx.sampleRate, speech: null, data: null, drop(redo) { ctrl.abort(); seg.speech?.stop(redo); seg.speech = null; } };
   const asked = performance.now();
   let said = '';
   const speak = (language, text) => {
@@ -180,21 +188,24 @@ const handlers = {
   pause(samples) { ahead = begin(samples, segs); },
   keep(quietMs) {
     if (ahead && settled(ahead, quietMs)) { segs.push(ahead); ahead = null; return true; }
-    dropAhead();
+    ahead?.drop(true); ahead = null; // it will be redone with what comes next
     return false;
   },
   end(samples) { const seg = ahead || begin(samples, segs); ahead = null; turn([...segs, seg]); },
   cancel() { dropAhead(); if (segs.length) turn([...segs]); return segs.length > 0; },
 };
 
-function clearWords() { $('translation').textContent = $('heard').textContent = ''; $('words').classList.remove('long'); }
+function clearWords() { $('translation').textContent = $('heard').textContent = ''; $('words').classList.remove('long'); $('words').hidden = true; }
 function showWords(data) {
   const add = (el, text) => { el.textContent = (el.textContent + ' ' + text).trim(); };
   document.body.dataset.to = $('translation').lang = data.to;
   $('heard').lang = data.language;
+  const name = { en: 'English', es: 'Español' };
+  $('fromname').textContent = name[data.language]; $('toname').textContent = name[data.to];
+  $('words').hidden = false;
   add($('translation'), data.translation); add($('heard'), data.heard);
-  $('words').classList.toggle('long', $('translation').textContent.length > 140);
-  if (state !== 'speaking') show('speaking', data.to === 'es' ? 'Español' : 'English', 'Tap to skip · Toca para saltar');
+  $('words').classList.toggle('long', $('translation').textContent.length > 110);
+  if (state !== 'speaking') show('speaking', 'Speaking · Hablando', 'Tap to skip · Toca para saltar');
 }
 
 // Shown on the Voice screen, to tell which part is slow on a given phone.
@@ -263,7 +274,7 @@ async function say(next, signal, onstart) {
   if (voice.state === 'ready') {
     return playAll(async i => {
       const seg = await next(i);
-      if (seg && (!seg.speech || (seg.speech.stopped && !seg.speech.parts.length))) {
+      if (seg && (!seg.speech || seg.speech.list.some(({ p }) => p.failed))) {
         seg.speech = prepare(seg.data.to); seg.speech.add(seg.data.text);
       }
       return seg && seg.speech;
@@ -313,12 +324,15 @@ document.addEventListener('click', () => {
 
 // Mute: whatever was just said is translated right away, and nothing else is
 // heard until the button is pressed again.
-$('mute').onclick = e => {
-  e.stopPropagation();
-  muted = !muted;
+function setMuted(on) {
+  muted = on;
   $('mute').setAttribute('aria-pressed', muted);
   $('mute').querySelector('span').textContent = muted ? 'Unmute' : 'Mute';
   document.body.classList.toggle('muted', muted);
+}
+$('mute').onclick = e => {
+  e.stopPropagation();
+  setMuted(!muted);
   if (state !== 'listening') return;
   if (muted && detector.talking) detector.finish();
   if (state === 'listening') { if (!muted) detector.reset(); listen(); }
@@ -330,20 +344,36 @@ $('app').addEventListener('click', () => {
   else if (state === 'speaking') { const c = current; current = null; c?.ctrl.abort(); c?.list.forEach(s => s.drop()); listen(); }
 });
 
+// Leaving the app stops the mic completely. Coming back starts everything afresh:
+// after an interruption, an iPhone's old mic and audio often stay silent for good.
+function sleep() {
+  session++;
+  close();
+  ctx?.close().catch(() => {}); ctx = null;
+}
+let waking;
+function wakeUp(tries = 3) {
+  clearTimeout(waking);
+  if (document.hidden || !$('setup').hidden || stream) return;
+  if (!opening) open();
+  // The phone may not hand over the mic in the very first moment.
+  if (tries) waking = setTimeout(() => { if (!stream) wakeUp(tries - 1); }, 700);
+}
+// While listening, sound must keep arriving. If the mic has gone dead (nothing at
+// all, or pure zeros ever since it was opened), start it again.
+let restarts = 0;
+setInterval(() => {
+  if (state !== 'listening' || document.hidden || !stream) return;
+  const now = performance.now(), silent = now - heardMic > 2500, zeros = !alive && !muted && now - opened > 3000;
+  if (alive && !silent) restarts = 0;
+  if (!silent && !zeros) return;
+  if (restarts++ < 2) { sleep(); wakeUp(); }
+  else if (silent) { sleep(); show('stopped', 'Tap to start · Toca para empezar'); }
+}, 1000);
+addEventListener('pageshow', e => { if (e.persisted) { sleep(); wakeUp(); } });
 document.addEventListener('visibilitychange', () => {
-  const track = stream?.getAudioTracks()[0];
-  if (document.hidden) {
-    // Never listen in the background. An iPhone asks for permission again if the
-    // mic is given back, so there it is switched off but kept.
-    if (!IPHONE || !track) return close();
-    stopTurn(); track.enabled = false; ctx.suspend();
-  } else if ($('setup').hidden) {
-    if (track?.readyState !== 'live') { close(); return open(); }
-    track.enabled = true;
-    ctx.resume(); detector.reset(); listen();
-    const since = performance.now();
-    setTimeout(() => { if (!document.hidden && stream && heardMic < since) { close(); open(); } }, 2000);
-  }
+  if (!document.hidden) checkVoice();
+  if (document.hidden) { sleep(); setMuted(false); } else wakeUp();
 });
 
 // ---------- Settings: voice and key ----------
