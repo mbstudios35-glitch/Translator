@@ -1,8 +1,7 @@
 // Opens instantly from cache, then refreshes the cache for next time.
-const CACHE = 'habla-6';
+const CACHE = 'habla-7';
 const FILES = ['./', 'style.css', 'app.js', 'detector.js', 'gemini.js', 'voice.js', 'voice-worker.js', 'mic-worklet.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'voice/ort.wasm.min.mjs', 'voice/ort-wasm-simd-threaded.mjs', 'voice/ort-wasm-simd-threaded.wasm'];
-const IPHONE = /iPhone|iPad|Macintosh.*Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent);
 
 self.addEventListener('install', e => {
   self.skipWaiting();
@@ -16,9 +15,9 @@ self.addEventListener('activate', e => e.waitUntil((async () => {
   if (old.length) for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url).catch(() => {});
 })()));
 
-// These headers let the voice use several processor cores, which matters on Android.
+// These headers let the voice use several processor cores.
 function isolate(res) {
-  if (IPHONE || !res.ok) return res;
+  if (!res.ok) return res;
   const headers = new Headers(res.headers);
   headers.set('Cross-Origin-Opener-Policy', 'same-origin');
   headers.set('Cross-Origin-Embedder-Policy', 'require-corp');

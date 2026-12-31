@@ -1,6 +1,6 @@
-import { Detector, SILENCE_MS } from './detector.js';
+import { Detector } from './detector.js';
 import { translate, warm, findModels, DEFAULT_MODELS } from './gemini.js';
-import { voice, VOICES, loadVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
+import { IPHONE, voice, VOICES, loadVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -10,7 +10,7 @@ const store = {
 
 let key = store.get('key'), models = store.get('models').split(',').filter(Boolean);
 if (!models.length) models = DEFAULT_MODELS;
-let state = 'starting', ctx, stream, source, detector, wake, opening = false;
+let state = 'starting', ctx, stream, source, detector, wake, opening = false, muted = false, heardMic = 0;
 let deviceVoice = false; // phones only allow their built-in voice after a tap
 
 const STATUS = {
@@ -33,7 +33,7 @@ voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hin
 
 function listen(status, hint) {
   detector?.release();
-  show('listening', status, hint);
+  show('listening', status || (muted ? 'Muted · Silenciado' : undefined), hint);
 }
 
 // ---------- Microphone ----------
@@ -59,6 +59,8 @@ async function open() {
     detector = new Detector(ctx.sampleRate, handlers);
     const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 });
     node.port.onmessage = ({ data }) => {
+      heardMic = performance.now();
+      if (muted || document.hidden) return;
       if (!['listening', 'thinking', 'speaking'].includes(state)) return;
       const rms = detector.push(data, state === 'speaking' ? guard() : 0);
       if (state === 'speaking') learn(rms);
@@ -76,9 +78,13 @@ async function open() {
   } finally { opening = false; }
 }
 
-function close() {
+function stopTurn() {
   dropAhead(); current?.ctrl.abort(); [...segs, ...(current?.list || [])].forEach(s => s.drop()); current = null; segs = [];
   window.speechSynthesis?.cancel();
+}
+
+function close() {
+  stopTurn();
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
   source?.disconnect(); wake?.release().catch(() => {});
   stream = source = wake = null;
@@ -132,8 +138,8 @@ function begin(samples, before) {
 
 // The mic stays on while the app talks, so it can tell when someone keeps going.
 // To avoid hearing itself, it learns how much of its own voice comes back in
-// (0 = not learned yet, so nothing can interrupt the very first translation).
-let echo = 0, seen = [], recent = [], replaying = false, last = null;
+// (0 = not learned yet, so nothing can interrupt the very first translation ever).
+let echo = +store.get('echo') || 0, seen = [], recent = [], replaying = false, last = null;
 const wave = new Float32Array(2048);
 function guard() {
   let level = 0;
@@ -147,6 +153,7 @@ function learned() {
   if (seen.length < 20) return;
   const high = seen.sort((a, b) => a - b)[Math.floor(seen.length * 0.97)];
   echo = echo ? (echo + high) / 2 : Math.max(high, 1e-4);
+  store.set('echo', echo);
 }
 const words = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean);
 function heardItself(transcript) {
@@ -198,7 +205,7 @@ function timing(total, list) {
 
 async function turn(list) {
   const ctrl = new AbortController(), { signal } = ctrl, mine = current = { ctrl, list };
-  const continued = continuing, stopped = performance.now() - SILENCE_MS; continuing = false;
+  const continued = continuing, stopped = performance.now() - (muted ? 0 : detector.wait); continuing = false;
   show('thinking');
   let status, hint, failure;
   try {
@@ -304,15 +311,39 @@ document.addEventListener('click', () => {
   if (state !== 'speaking') speechSynthesis.speak(new SpeechSynthesisUtterance('')); // unlocks the voice on iPhone
 }, true);
 
+// Mute: whatever was just said is translated right away, and nothing else is
+// heard until the button is pressed again.
+$('mute').onclick = e => {
+  e.stopPropagation();
+  muted = !muted;
+  $('mute').setAttribute('aria-pressed', muted);
+  $('mute').querySelector('span').textContent = muted ? 'Unmute' : 'Mute';
+  document.body.classList.toggle('muted', muted);
+  if (state !== 'listening') return;
+  if (muted && detector.talking) detector.finish();
+  if (state === 'listening') { if (!muted) detector.reset(); listen(); }
+};
+
 $('app').addEventListener('click', () => {
   if (state === 'stopped') { ctx?.resume(); open(); }
-  else if (state === 'listening') detector.finish(); // done talking: don't wait for the silence
+  else if (state === 'listening' && !muted) detector.finish(); // done talking: don't wait for the silence
   else if (state === 'speaking') { const c = current; current = null; c?.ctrl.abort(); c?.list.forEach(s => s.drop()); listen(); }
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) close(); // never listen in the background
-  else if ($('setup').hidden) open();
+  const track = stream?.getAudioTracks()[0];
+  if (document.hidden) {
+    // Never listen in the background. An iPhone asks for permission again if the
+    // mic is given back, so there it is switched off but kept.
+    if (!IPHONE || !track) return close();
+    stopTurn(); track.enabled = false; ctx.suspend();
+  } else if ($('setup').hidden) {
+    if (track?.readyState !== 'live') { close(); return open(); }
+    track.enabled = true;
+    ctx.resume(); detector.reset(); listen();
+    const since = performance.now();
+    setTimeout(() => { if (!document.hidden && stream && heardMic < since) { close(); open(); } }, 2000);
+  }
 });
 
 // ---------- Settings: voice and key ----------
@@ -321,7 +352,7 @@ function setup(message = '') {
   $('setup').hidden = false;
   $('setup').classList.toggle('new', !key || !!message);
   $('keyerr').textContent = message;
-  const status = { ready: `ready, speed ${voiceCost().toFixed(2)}`, downloading: `still downloading, ${voice.progress}%`, building: 'starting up', failed: 'could not load' };
+  const status = { ready: `ready, speed ${voiceCost().toFixed(2)}, ${voice.threads} core${voice.threads > 1 ? 's' : ''}`, downloading: `still downloading, ${voice.progress}%`, building: 'starting up', failed: 'could not load' };
   $('speed').textContent = `Speed check. Voice: ${status[voice.state] || voice.state}. ${store.get('timing')}`;
 }
 $('keybtn').onclick = () => { close(); show('stopped'); setup(); };
@@ -386,5 +417,5 @@ if (crashes < 2) {
   };
   addEventListener('pagehide', () => { if (voice.state === 'building') store.set('voiceStarts', crashes); });
   navigator.storage?.persist?.().catch(() => {});
-  loadVoice();
+  loadVoice(crashes ? 1 : undefined); // crashed last time: try the gentler way
 } else voice.state = 'failed';

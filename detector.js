@@ -1,6 +1,8 @@
 // Decides when someone is talking and when they have finished.
 export const SILENCE_MS = 800;    // quiet needed before the translation is spoken
 export const HEADSTART_MS = 350;  // quiet after which translation starts in the background
+export const LONG_SILENCE_MS = 1100; // the same, once someone has talked for a while: they pause longer
+const LONG_TURN_MS = 8000;
 const START_MS = 60, BUTT_IN_MS = 160, MIN_VOICED_MS = 250, PREROLL_MS = 400, MAX_MS = 120000, FLOOR_MS = 4000;
 
 export class Detector {
@@ -15,7 +17,7 @@ export class Detector {
   reset() {
     this.frames = []; this.talking = false; this.paused = false;
     this.loudMs = 0; this.voicedMs = 0; this.quietMs = 0; this.lastLoud = 0;
-    this.held = null;
+    this.held = null; this.voice = 0; this.long = false;
   }
 
   release() { this.held = null; }
@@ -37,7 +39,11 @@ export class Detector {
     for (const s of frame) sum += s * s;
     const rms = Math.sqrt(sum / frame.length);
     const floor = this.floor(rms, ms);
-    const loud = rms > (this.talking ? Math.max(0.003, floor * 2) : Math.max(0.005, floor * 3, guard));
+    // Follow the main speaker: once their level is known, people talking further
+    // away don't count as them carrying on.
+    const loud = rms > (this.talking ? Math.max(0.003, floor * 2, this.voice * 0.14)
+      : Math.max(0.005, floor * 3, guard, this.held ? this.voice * 0.3 : 0));
+    if (this.talking && loud) this.voice += (rms - this.voice) * (rms > this.voice ? 0.2 : 0.01);
 
     this.frames.push(frame);
     this.loudMs = loud ? this.loudMs + ms : 0;
@@ -47,6 +53,7 @@ export class Detector {
       if (this.loudMs >= (this.held ? BUTT_IN_MS : START_MS)) {
         const continued = !!this.held;
         this.talking = true; this.quietMs = 0;
+        if (!continued) this.voice = rms;
         this.voicedMs = continued ? MIN_VOICED_MS : this.loudMs;
         this.on.start(continued);
         if (continued && !this.on.keep(SILENCE_MS)) this.frames = [...this.held, ...this.frames];
@@ -72,15 +79,18 @@ export class Detector {
     if (this.quietMs >= HEADSTART_MS && !this.paused && this.voicedMs >= MIN_VOICED_MS) {
       this.paused = true; this.on.pause(this.audio(ms));
     }
-    if (this.quietMs >= SILENCE_MS || this.frames.length * ms >= MAX_MS) this.finish(ms);
+    if (this.frames.length * ms > LONG_TURN_MS) this.long = true;
+    this.wait = this.long ? LONG_SILENCE_MS : SILENCE_MS;
+    if (this.quietMs >= this.wait || this.frames.length * ms >= MAX_MS) this.finish(ms);
     return rms;
   }
 
   finish(ms = 1024 / this.rate * 1000) {
     if (!this.talking) return;
     const ok = this.voicedMs >= MIN_VOICED_MS, audio = ok && this.audio(ms);
-    const held = ok && this.spoken(ms);
+    const held = ok && this.spoken(ms), level = this.voice;
     this.reset();
+    this.voice = level;
     if (ok) { this.held = held; this.on.end(audio); } else if (this.on.cancel()) this.held = [];
   }
 

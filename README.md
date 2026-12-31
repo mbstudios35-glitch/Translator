@@ -5,4 +5,4 @@ Static files, no build step, served by GitHub Pages. Each phone needs its own Ge
 
 - Listening and translating: Google Gemini (`gemini.js`)
 - Voice: Supertonic 3, runs on the phone, no limits (`voice.js`, `voice-worker.js`, model files in `voice/`; code MIT, `vector_estimator` re-packed here to run faster, `vocoder-clean` with its noisy activation rounding removed; model weights under Supertone's OpenRAIL-M licence)
-- Wait before translating: `SILENCE_MS` in `detector.js`. After changing app files, bump `CACHE` in `sw.js`.
+- Wait before translating: `SILENCE_MS` and `LONG_SILENCE_MS` in `detector.js`. After changing app files, bump `CACHE` in `sw.js`.

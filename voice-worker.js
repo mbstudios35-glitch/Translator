@@ -3,8 +3,7 @@
 // Pipeline adapted from supertone-inc/supertonic (MIT, see voice/LICENSE).
 import * as ort from './voice/ort.wasm.min.mjs';
 
-// Extra threads need headers that sw.js adds (not on iPhone, where one fast core is safer).
-ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+ort.env.wasm.initTimeout = 15000;
 ort.env.wasm.wasmPaths = new URL('voice/', import.meta.url).href;
 
 const CACHE = 'habla-voice-2'; // change when the voice files change
@@ -136,7 +135,8 @@ onmessage = ({ data: m }) => {
   if (m.stop) { stopped.add(m.stop); return; }
   queue = queue.then(async () => {
     try {
-      if (m.load) { 
+      if (m.load) {
+        ort.env.wasm.numThreads = self.crossOriginIsolated ? m.threads : 1; // sw.js adds the headers this needs
         await load();
         const none = () => {};
         await synth('Hola, buenos días.', 'es', m.voice, 1, none); // the first run is always slow

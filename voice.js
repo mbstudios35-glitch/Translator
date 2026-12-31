@@ -24,10 +24,20 @@ export const voiceCost = () => cost;
 let worker, nextId = 1, settle;
 const jobs = new Map();
 
-export function loadVoice() {
+export const IPHONE = /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const CORES = Math.min(IPHONE ? 2 : 4, navigator.hardwareConcurrency || 1);
+
+export function loadVoice(threads = CORES) {
   if (worker) return;
   worker = new Worker('voice-worker.js', { type: 'module' });
-  voice.ready = new Promise(r => { settle = r; });
+  voice.ready ||= new Promise(r => { settle = r; });
+  voice.threads = self.crossOriginIsolated ? threads : 1;
+  // Several cores are faster, but if that doesn't work here, go back to one.
+  let stuck;
+  const failed = () => {
+    clearTimeout(stuck); worker?.terminate(); worker = null;
+    if (voice.threads > 1 && voice.state !== 'ready') loadVoice(1); else change('failed');
+  };
   const change = (state, progress = 0) => {
     voice.state = state; voice.progress = progress; voice.onchange();
     if (state === 'ready' || state === 'failed') settle(state === 'ready');
@@ -36,12 +46,12 @@ export function loadVoice() {
   worker.onmessage = ({ data: m }) => {
     if (m.id) return jobs.get(m.id)?.(m);
     if (m.progress !== undefined) change('downloading', m.progress);
-    if (m.building) change('building');
-    if (m.ready) { cost = m.cost; change('ready'); }
-    if (m.error) { worker.terminate(); worker = null; change('failed'); }
+    if (m.building) { change('building'); stuck = setTimeout(failed, threads > 1 ? 25000 : 90000); }
+    if (m.ready) { clearTimeout(stuck); cost = m.cost; change('ready'); }
+    if (m.error) failed();
   };
-  worker.onerror = () => { worker = null; change('failed'); };
-  worker.postMessage({ load: true, voice: voice.id });
+  worker.onerror = failed;
+  worker.postMessage({ load: true, voice: voice.id, threads });
 }
 
 // Speech for one stretch of translation. add() starts making it at once, long

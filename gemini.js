@@ -38,7 +38,7 @@ async function call(path, key, body, signal) {
   return res;
 }
 
-const SLOW_MS = 2000; // no answer by then: ask the next model too, and use whichever is first
+const SLOW_MS = 1300; // no answer by then: ask the next model too, and use whichever is first
 
 // Opens the connection while someone is still talking, so it is ready when needed.
 let warmed = 0;
