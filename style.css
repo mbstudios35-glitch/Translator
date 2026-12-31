@@ -63,3 +63,4 @@ body[data-state=stopped]{--bg:#e6e1d6}
 #status,#hint{white-space:pre-line}#hint{line-height:1.3}
 .unneeded{visibility:hidden}
 [data-state=done] #orb,[data-state=failed] #orb{display:none}
+#buttons #replay{flex-basis:100%;min-height:62px;flex-direction:row;gap:10px}

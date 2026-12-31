@@ -38,6 +38,9 @@ async function file(name, onBytes) {
 async function load() {
   // Download everything before building, so the two never compete for memory.
   let got = 0;
+  // Tell a first download from simply opening what is already saved here.
+  const saved = await Promise.all(FILES.map(async name => !!(await caches.match(new URL('voice/' + name, self.location)).catch(() => null))));
+  if (saved.every(Boolean)) postMessage({ saved: true });
   for (const name of FILES) await file(name, n => { got += n; postMessage({ progress: Math.min(100, Math.floor(got / TOTAL * 100)) }); });
   postMessage({ building: true });
   // Clear out files that an earlier version stored.

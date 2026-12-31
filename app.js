@@ -27,6 +27,7 @@ function show(next, status, hint = '') {
   const after = ['thinking', 'speaking', 'done', 'failed'].includes(next);
   $('translate').hidden = !(next === 'listening' || next === 'failed');
   $('more').hidden = !after;
+  $('replay').hidden = !(next === 'done' || (next === 'failed' && shownPart()));
   // While listening it keeps its place even when not needed yet, so that the
   // Translate button never moves.
   $('again').hidden = !(after || next === 'listening');
@@ -41,7 +42,7 @@ function show(next, status, hint = '') {
 }
 
 function voiceNote() {
-  if (voice.state === 'downloading') return voice.progress ? `Getting the voice, one time only · Descargando la voz, solo una vez: ${voice.progress}%` : '';
+  if (voice.state === 'downloading' && !voice.saved) return voice.progress ? `Getting the voice, one time only · Descargando la voz, solo una vez: ${voice.progress}%` : '';
   return voice.state === 'failed' ? 'Using the phone’s own voice · Usando la voz del teléfono' : '';
 }
 voice.onchange = () => { if (state === 'listening' && !detector?.talking) $('hint').textContent = twoLines(voiceNote()); };
@@ -116,7 +117,8 @@ function close(keep) {
 // while they are still talking, so the start is ready the moment they stop.
 // A stretch is settled once it is long enough and ended in a real pause, so that
 // sentences are rarely split.
-const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quietMs >= 500) || (seg.seconds >= 2 && quietMs >= 2500);
+// One that was reopened with Keep talking is best redone whole, with what follows.
+const settled = (seg, quietMs) => seg.seconds >= 10 || (!seg.reopened && ((seg.seconds >= 6 && quietMs >= 500) || (seg.seconds >= 4 && quietMs >= 2500)));
 let segs = [], ahead = null; // said so far: stretches that are settled, and the latest one
 let current = null; // the turn being translated or shown: { ctrl, list }
 let deafUntil = 0;
@@ -135,6 +137,9 @@ function spokenSeconds(samples) {
   return levels.filter(l => l > top * 0.2).length * n / ctx.sampleRate;
 }
 
+// Just the words, to compare two texts.
+const plain = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean).join(' ');
+
 function begin(samples, before) {
   asks.push(performance.now());
   const rate = ctx.sampleRate;
@@ -143,21 +148,22 @@ function begin(samples, before) {
   const asked = performance.now();
   let said = '';
   const speak = (language, text) => {
-    if (signal.aborted || voice.state !== 'ready') return;
+    if (signal.aborted || voice.state !== 'ready') return false;
     seg.speech ||= prepare(language === 'en' ? 'es' : 'en');
     seg.speech.add(text);
+    return true;
   };
   // What was said earlier in this turn, for context (whatever is known by now).
   const known = before.map(b => b.data).filter(Boolean).slice(-4);
   const context = known.length ? { heard: known.map(d => d.heard).join(' '), translation: known.map(d => d.translation).join(' ') } : null;
   // Voice the first sentence before the rest is known. Numbers wait for their
   // spelled-out form.
-  const ask = (list = models) => translate(key, list, samples, rate, signal, (language, text) => {
+  const ask = (list = models, before = context) => translate(key, list, samples, rate, signal, (language, text) => {
     if (said || !/[.!?]\s+\S/.test(text)) return;
     const [first, next] = sentences(text);
     if (!next || /[\d$€%°&+=@/]/.test(first)) return;
-    said = first; speak(language, first);
-  }, context);
+    if (speak(language, first)) said = first;
+  }, before);
   // Every piece matters: keep trying, waiting for the limit to pass if need be.
   const insist = async () => {
     const until = performance.now() + 75000;
@@ -173,6 +179,13 @@ function begin(samples, before) {
   };
   const length = spokenSeconds(samples);
   seg.result = insist().then(async r => {
+    // Given what came before, a short piece sometimes comes back empty, or as a repeat
+    // of the earlier words. Then ask about it on its own: nothing may be left out.
+    const now = plain(r.transcript || '');
+    if (context && length > 0.3 && (!r.translation || (now.includes(' ') && ` ${plain(context.heard)} `.includes(` ${now} `)))) {
+      const alone = await ask(models, null).catch(() => r);
+      if (alone.translation) return alone;
+    }
     // Far too few words for that much talking: something was skipped. Ask another.
     const size = x => (x.transcript || '').length;
     if (length < 5 || size(r) > length * 4 || models.length < 2) return r;
@@ -180,7 +193,7 @@ function begin(samples, before) {
     return size(other) > size(r) ? other : r;
   }).then(r => {
     seg.google = performance.now() - asked; seg.model = r.model;
-    if (!r.translation || (r.language !== 'en' && r.language !== 'es')) { seg.speech?.stop(); seg.speech = null; return null; }
+    if (!r.translation || (r.language !== 'en' && r.language !== 'es')) { seg.speech?.stop(); seg.speech = null; seg.unclear = length > 1; return null; }
     const text = (r.spoken || r.translation).trim();
     if (said && !text.startsWith(said)) { seg.speech?.stop(); seg.speech = null; said = ''; }
     const rest = text.slice(said.length).trim();
@@ -217,6 +230,7 @@ function translateNow() {
   }
   if (state !== 'listening') return;
   const samples = detector.take(), list = [...segs];
+  if (ahead && detector.more) { ahead.drop(true); ahead = null; }
   if (ahead) list.push(ahead); else if (samples) list.push(begin(samples, segs));
   segs = []; ahead = null;
   setMuted(false);
@@ -228,7 +242,7 @@ function keepTalking() {
   current = null; ctrl.abort();
   segs = [...list];
   // The last stretch may have been cut off mid-sentence: it can still grow.
-  if (detector.held) { ahead = segs.pop(); if (ahead.failed) ahead = null; }
+  if (detector.held) { ahead = segs.pop(); ahead.failed ? ahead = null : ahead.reopened = true; }
   detector.resume();
   deafUntil = performance.now() + 300;
   listen('Go on, then press Translate · Siga y luego toque Traducir');
@@ -258,7 +272,6 @@ function showWords(seg) {
   $('words').hidden = false;
   seg.spans = [add($('heard'), data.heard), add($('translation'), data.translation)];
   $('words').classList.toggle('long', Math.max($('translation').textContent.length, $('heard').textContent.length) > 110);
-  if (state === 'thinking') show('speaking');
 }
 // In a long translation, scroll along to what is being said.
 function follow(seg) {
@@ -283,10 +296,11 @@ async function turn(list) {
     // All the words appear at the moment the voice starts; any still being
     // translated are added as soon as they are known.
     const heard = [];
-    let begun = false, shown = 0;
+    let begun = false, waiting = false, shown = 0;
     const reveal = () => {
       if (signal.aborted || !begun) return;
       for (; shown < list.length && list[shown].done; shown++) showWords(list[shown]);
+      if (state === 'thinking' && shownPart()) show('speaking', waiting ? 'Getting the voice ready · Preparando la voz' : undefined);
     };
     list.forEach(seg => seg.result.catch(() => {}).then(() => { seg.done = true; reveal(); }));
     const spoken = await say(async i => {
@@ -298,14 +312,16 @@ async function turn(list) {
       return list[i];
     }, signal, i => {
       if (signal.aborted) return;
-      if (!begun) { begun = true; timing(performance.now() - pressed, list); }
+      if (!begun || waiting) { begun = true; timing(performance.now() - pressed, list); }
+      if (waiting) { waiting = false; if (state === 'speaking') show('speaking'); }
       reveal(); follow(list[i]);
-    });
+    }, () => { if (!signal.aborted) { begun = waiting = true; reveal(); } });
     if (signal.aborted) return;
     begun = true; reveal();
     if (failure) throw failure;
     if (!heard.length) { startOver(); return listen('Didn’t catch that, say it again · No entendí, repita por favor'); }
-    if (!spoken) hint = 'No sound? Press New message and try again · ¿Sin sonido? Toque Mensaje nuevo e intente otra vez';
+    if (!spoken) hint = 'No sound? Press Play again · ¿Sin sonido? Toque Repetir';
+    else if (list.some(s => s.unclear)) hint = 'One part was not clear · Una parte no se entendió';
   } catch (e) {
     if (signal.aborted) return;
     if (e.badKey) { close(); return setup('Google did not accept that key · Google no aceptó esa clave'); }
@@ -319,21 +335,31 @@ async function turn(list) {
 
 // ---------- Voice ----------
 // next(i) resolves to the i-th stretch, null to skip it, undefined at the end.
-async function say(next, signal, onstart) {
-  // Saved on the phone and just starting up: worth a short wait to keep one voice.
-  if (voice.state === 'building') await Promise.race([voice.ready, new Promise(r => setTimeout(r, 15000))]);
-  if (signal.aborted) return true;
-  if (voice.state === 'ready') {
-    return playAll(async i => {
-      const seg = await next(i);
+async function say(next, signal, onstart, onwait) {
+  let from = 0, heard = false;
+  // The voice is on the phone, just not started yet: wait for it. (During the very
+  // first download the phone's own voice has to do.)
+  for (let tries = 0; tries < 3 && !signal.aborted; tries++) {
+    if (voice.state !== 'ready' && voice.state !== 'failed' && (voice.saved || voice.state === 'building')) {
+      const slow = setTimeout(onwait, 700);
+      await Promise.race([voice.ready, new Promise(r => { setTimeout(r, 60000); signal.addEventListener('abort', r, { once: true }); })]);
+      clearTimeout(slow);
+    }
+    if (signal.aborted) return true;
+    if (voice.state !== 'ready') break;
+    const start = from;
+    const result = await playAll(async i => {
+      const seg = await next(start + i);
       if (seg && (!seg.speech || seg.speech.list.some(({ p }) => p.failed))) {
         seg.speech = prepare(seg.data.to); seg.speech.add(seg.data.text);
       }
       return seg && seg.speech;
-    }, ctx, signal, onstart);
+    }, ctx, signal, i => onstart(start + i));
+    heard ||= result.heard;
+    if (result.broken < 0) return result.heard;
+    from += result.broken; // the voice had to be restarted: go on from there
   }
-  let heard = true; // the phone's own voice, only until the real one has downloaded
-  for (let i = 0, seg; !signal.aborted && (seg = await next(i)) !== undefined; i++) {
+  for (let i = from, seg; !signal.aborted && (seg = await next(i)) !== undefined; i++) {
     if (seg) onstart(i);
     if (seg) heard = await sayOnDevice(seg.data.text, seg.data.to, signal);
   }
@@ -368,10 +394,19 @@ function sayOnDevice(text, lang, signal) {
 }
 
 // ---------- Taps ----------
+// iPhones trust sound more when it begins with a tap.
+function wakeSound() {
+  if (!ctx) return;
+  ctx.resume().catch(() => {});
+  const s = ctx.createBufferSource();
+  s.buffer = ctx.createBuffer(1, 1, ctx.sampleRate); s.connect(ctx.destination); s.start();
+}
+// The phone's own voice also needs a tap once, but unlocking it can cut off other
+// sound, so only if it is going to be used.
 document.addEventListener('click', () => {
-  if (deviceVoice || !window.speechSynthesis) return;
+  if (deviceVoice || !window.speechSynthesis || voice.state === 'ready' || voice.state === 'building' || voice.saved) return;
   deviceVoice = true;
-  if (state !== 'speaking') speechSynthesis.speak(new SpeechSynthesisUtterance('')); // unlocks the voice on iPhone
+  if (state !== 'speaking') speechSynthesis.speak(new SpeechSynthesisUtterance(''));
 }, true);
 
 // Mute: a break in listening. What was said so far is kept.
@@ -385,10 +420,11 @@ $('mute').onclick = () => { setMuted(!muted); listen(); };
 
 // A second tap on the same spot right after a press must not hit the next button.
 let pressedAt = 0;
-for (const [id, act] of [['translate', translateNow], ['more', keepTalking], ['again', startOver]]) {
+for (const [id, act] of [['translate', translateNow], ['more', keepTalking], ['again', startOver], ['replay', () => { if (current) turn(current.list); }]]) {
   $(id).onclick = () => {
     if (performance.now() - pressedAt < 500) return;
     pressedAt = performance.now();
+    wakeSound();
     act();
   };
 }
@@ -502,16 +538,19 @@ open();
 if (key) findModels(key).then(m => { models = m; store.set('models', m.join()); }, () => {});
 
 // If starting the voice ever crashes this phone, don't get stuck crashing: after
-// two failed starts in a row, use the phone's voice instead.
-const crashes = +store.get('voiceStarts') || 0;
-if (crashes < 2) {
+// four failed starts in a row, use the phone's voice instead this once.
+let crashes = +store.get('voiceStarts') || 0;
+if (crashes < 4) {
   const update = voice.onchange;
   voice.onchange = () => {
     if (voice.state === 'building') store.set('voiceStarts', crashes + 1);
     if (voice.state === 'ready' || voice.state === 'failed') store.set('voiceStarts', 0);
     update();
   };
-  addEventListener('pagehide', () => { if (voice.state === 'building') store.set('voiceStarts', crashes); });
+  // Being closed while starting is not a crash.
+  const left = () => { if (voice.state === 'building') store.set('voiceStarts', crashes); };
+  addEventListener('pagehide', left);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) left(); });
   navigator.storage?.persist?.().catch(() => {});
   loadVoice(crashes ? 1 : undefined); // crashed last time: try the gentler way
-} else voice.state = 'failed';
+} else { voice.state = 'failed'; store.set('voiceStarts', 2); } // and try again next time

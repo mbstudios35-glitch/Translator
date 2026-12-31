@@ -88,7 +88,15 @@ export class Detector {
   // Translate was pressed: the last stretch, or null if there is nothing (new) in it.
   // It is held, in case the button was pressed too soon.
   take() {
+    this.more = false;
     if (!this.talking || this.voicedMs < 100) { this.reset(); return null; }
+    // Something said softly since the last pause, not loud enough to count as going
+    // on, still belongs to the message.
+    if (this.paused) {
+      const faint = Math.max(0.0025, Math.min(...this.levels) * 2, this.voice * 0.06);
+      const after = this.rmss.map((v, i) => i >= this.sent && v > faint ? i : -1).filter(i => i >= 0);
+      if (after.length * this.ms >= 120) { this.more = true; this.lastLoud = after.at(-1) + 1; }
+    }
     const samples = this.audio(), { voice } = this;
     const held = { frames: this.frames.slice(0, this.sent), rmss: this.rmss.slice(0, this.sent), lastLoud: this.lastLoud };
     this.reset();

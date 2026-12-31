@@ -43,11 +43,14 @@ export function loadVoice(threads = CORES) {
     if (state === 'ready' || state === 'failed') settle(state === 'ready');
   };
   change('downloading');
+  voice.lastWord = performance.now();
   worker.onmessage = ({ data: m }) => {
+    voice.lastWord = performance.now();
+    if (m.saved) { voice.saved = true; voice.onchange(); }
     if (m.id) return jobs.get(m.id)?.(m);
     if (m.progress !== undefined) change('downloading', m.progress);
     if (m.building) { change('building'); stuck = setTimeout(failed, threads > 1 ? 25000 : 90000); }
-    if (m.ready) { clearTimeout(stuck); cost = m.cost; change('ready'); }
+    if (m.ready) { voice.saved = true; clearTimeout(stuck); cost = m.cost; change('ready'); }
     if (m.error) failed();
   };
   worker.onerror = failed;
@@ -62,7 +65,7 @@ function phrase(text, lang, first) {
   let p = made.get(key);
   if (!p) {
     const id = nextId++, n = steps(first);
-    p = { key, id, chars: text.length, parts: [], done: false, users: 0, wake() {} };
+    p = { key, id, chars: text.length, parts: [], asked: performance.now(), done: false, users: 0, wake() {} };
     jobs.set(id, m => {
       if (m.error) p.done = p.failed = true;
       else { m.at = performance.now(); p.parts.push(m); p.done = m.last; }
@@ -120,19 +123,23 @@ export function prepare(lang) {
 }
 
 // Plays each job as soon as it has any sound. next(i) resolves to the i-th job,
-// null to skip it, or undefined at the end. Resolves true if anything was heard.
+// null to skip it, or undefined at the end. Resolves to { heard, broken }: whether there
+// was any sound, and which job could not be finished (-1: none).
 export async function playAll(next, ctx, signal, onstart = () => {}) {
   const playing = new Set();
-  let at = 0, pause = 0, begun = false, told = -1; // onstart(n) is called as job n is first heard
+  let at = 0, pause = 0, begun = false, broken = -1, told = -1; // onstart(n) is called as job n is first heard
   signal.addEventListener('abort', () => playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }));
-  for (let n = 0; !signal.aborted; n++) {
+  if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+  play: for (let n = 0; !signal.aborted; n++) {
     const job = await next(n);
     if (job === undefined) break;
     for (const [k, { p, clause }] of (job ? [...job.list] : []).entries()) {
       for (let i = 0; !signal.aborted;) {
         if (i >= p.parts.length) {
+          if (p.failed) { broken = n; break play; }
           if (p.done) break;
-          await new Promise(r => { p.wake = r; signal.addEventListener('abort', r, { once: true }); });
+          await new Promise(r => { p.wake = r; signal.addEventListener('abort', r, { once: true }); setTimeout(r, 3000); });
+          if (!p.done && performance.now() - Math.max(voice.lastWord, p.asked) > 10000) restartVoice(); // it has died
           continue;
         }
         const { samples, rate, last, rest, total, at: ready } = p.parts[i], length = samples.length / rate;
@@ -167,19 +174,31 @@ export async function playAll(next, ctx, signal, onstart = () => {}) {
       }
     }
   }
-  if (!begun) return false;
-  while (!signal.aborted && ctx.currentTime < at) await new Promise(r => setTimeout(r, 60));
-  return true;
+  // Wait for it to finish; if the phone's sound has stalled, nudge it, then give up.
+  let seen = ctx.currentTime, moved = performance.now(), heard = begun;
+  while (begun && !signal.aborted && ctx.currentTime < at) {
+    await new Promise(r => setTimeout(r, 60));
+    if (ctx.currentTime !== seen) { seen = ctx.currentTime; moved = performance.now(); }
+    else if (performance.now() - moved > 4000) { heard = false; break; }
+    else if (performance.now() - moved > 1000) ctx.resume().catch(() => {});
+  }
+  if (!heard) playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } });
+  return { heard, broken };
 }
 
 // After the phone has had the app asleep, make sure the voice is still alive.
 export function checkVoice() {
   if (voice.state !== 'ready') return;
-  const dead = setTimeout(() => {
-    worker?.terminate(); worker = null; made.clear(); jobs.clear();
-    voice.ready = null; change('building');
-    loadVoice(1);
-  }, 6000);
+  const dead = setTimeout(restartVoice, 6000);
   jobs.set('ping', () => { clearTimeout(dead); jobs.delete('ping'); });
   worker.postMessage({ ping: true });
+}
+
+function restartVoice() {
+  worker?.terminate(); worker = null;
+  const lost = [...made.values()].filter(p => !p.done);
+  made.clear(); jobs.clear();
+  voice.ready = null;
+  loadVoice(1);
+  for (const p of lost) { p.done = p.failed = true; p.wake(); }
 }
