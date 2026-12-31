@@ -50,10 +50,10 @@ export function warm(key) {
 }
 
 // onPartial(language, text so far) lets the voice begin before the answer is complete.
-export async function translate(key, models, samples, rate, signal, onPartial = () => {}, before = null) {
+export async function translate(key, models, samples, rate, signal, onPartial = () => {}, before = null, own = '') {
   const body = {
     systemInstruction: { parts: [{ text: PROMPT }] },
-    contents: [{ role: 'user', parts: [...(before ? [{ text: `The speaker is in the middle of a longer turn. So far they said: "${before.heard}"\nThat was translated as: "${before.translation}"\nThe audio carries straight on from there. Transcribe and translate only the audio, as a continuation; never repeat the earlier part. If it stops mid-sentence, let the translation stop there too.` }] : []), { inlineData: { mimeType: 'audio/wav', data: base64(wav16k(samples, rate)) } }] }],
+    contents: [{ role: 'user', parts: [...(own ? [{ text: `The speaker was cut off by this app's own voice, which may be audible in the audio, saying part of: "${own}"\nThat voice is not a speaker: leave it out completely, and translate everything the person says, before, during and after it.` }] : []), ...(before ? [{ text: `The speaker is in the middle of a longer turn. So far they said: "${before.heard}"\nThat was translated as: "${before.translation}"\nThe audio carries straight on from there. Transcribe and translate only the audio, as a continuation; never repeat the earlier part. If it stops mid-sentence, let the translation stop there too.` }] : []), { inlineData: { mimeType: 'audio/wav', data: base64(wav16k(samples, rate)) } }] }],
     generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA },
   };
   const awake = models.filter(m => !(resting.get(m) > Date.now()));

@@ -119,12 +119,19 @@ export function prepare(lang) {
   return job;
 }
 
+// Everything the voice says goes through here, so the app can tell itself apart
+// from a person.
+export function output(ctx) {
+  if (voice.out?.context !== ctx) { voice.out = ctx.createGain(); voice.out.connect(ctx.destination); }
+  return voice.out;
+}
+
 // Plays each job as soon as it has any sound. next(i) resolves to the i-th job,
 // null to skip it, or undefined at the end. Resolves true if anything was heard.
 export async function playAll(next, ctx, signal, onstart = () => {}) {
   const playing = new Set();
   let at = 0, pause = 0, begun = false;
-  if (voice.out?.context !== ctx) { voice.out = ctx.createAnalyser(); voice.out.fftSize = 2048; voice.out.connect(ctx.destination); }
+  output(ctx);
   signal.addEventListener('abort', () => playing.forEach(s => { try { s.stop(); } catch { /* already ended */ } }));
   for (let n = 0; !signal.aborted; n++) {
     const job = await next(n);

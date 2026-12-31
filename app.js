@@ -1,6 +1,7 @@
 import { Detector } from './detector.js';
+import { Echo } from './echo.js';
 import { translate, warm, findModels, DEFAULT_MODELS } from './gemini.js';
-import { voice, VOICES, loadVoice, checkVoice, voiceCost, prepare, playAll, sentences } from './voice.js';
+import { voice, VOICES, loadVoice, checkVoice, voiceCost, prepare, playAll, output, sentences } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -62,14 +63,19 @@ async function open() {
     if (!stream) return;
 
     detector = new Detector(ctx.sampleRate, handlers);
-    const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 });
-    node.port.onmessage = ({ data }) => {
+    echo = new Echo(ctx.sampleRate, savedEcho());
+    const node = new AudioWorkletNode(ctx, 'mic', { numberOfInputs: 2, numberOfOutputs: 0 });
+    output(ctx).connect(node, 0, 1);
+    node.port.onmessage = ({ data: { mic, own } }) => {
       heardMic = performance.now();
-      alive ||= data.some(v => v !== 0);
+      alive ||= mic.some(v => v !== 0);
       if (muted || document.hidden) return;
       if (!['listening', 'thinking', 'speaking'].includes(state)) return;
-      const rms = detector.push(data, state === 'speaking' ? guard() : 0);
-      if (state === 'speaking') learn(rms);
+      let rms = 0;
+      for (const v of mic) rms += v * v;
+      rms = Math.sqrt(rms / mic.length);
+      const person = echo.push(mic, own, rms, !detector.talking);
+      detector.push(mic, deviceTalking ? 0 : person);
       if (state === 'listening') $('orb').style.setProperty('--level', 1 + Math.min(0.7, rms * 6));
     };
     source = ctx.createMediaStreamSource(stream);
@@ -107,6 +113,7 @@ const settled = (seg, quietMs) => seg.seconds >= 10 || (seg.seconds >= 6 && quie
 let segs = [], ahead = null, current = null;
 
 function begin(samples, before) {
+  const own = cutOff;
   const ctrl = new AbortController(), { signal } = ctrl;
   const seg = { samples, seconds: samples.length / ctx.sampleRate, speech: null, data: null, drop(redo) { ctrl.abort(); seg.speech?.stop(redo); seg.speech = null; } };
   const asked = performance.now();
@@ -126,7 +133,7 @@ function begin(samples, before) {
     const [first, next] = sentences(text);
     if (!next || /[\d$€%°&+=@/]/.test(first)) return;
     said = first; speak(language, first);
-  }, context);
+  }, context, own);
   seg.result = ask().catch(e => {
     if (signal.aborted || e.badKey) throw e;
     return new Promise(r => setTimeout(r, 400)).then(ask); // one more try, so no part goes missing
@@ -145,29 +152,19 @@ function begin(samples, before) {
 }
 
 // The mic stays on while the app talks, so it can tell when someone keeps going.
-// To avoid hearing itself, it learns how much of its own voice comes back in
-// (0 = not learned yet, so nothing can interrupt the very first translation ever).
-let echo = +store.get('echo') || 0, seen = [], recent = [], replaying = false, last = null;
-const wave = new Float32Array(2048);
-function guard() {
-  let level = 0;
-  if (voice.out) { voice.out.getFloatTimeDomainData(wave); level = Math.sqrt(wave.reduce((n, v) => n + v * v, 0) / wave.length); }
-  recent.push(level);
-  if (recent.length > 18) recent.shift(); // about 400 ms, to cover the sound's travel time
-  return replaying || !echo ? Infinity : Math.max(0.012, Math.max(...recent) * echo * 2);
-}
-function learn(rms) { const out = Math.max(...recent); if (out > 0.02) seen.push(rms / out); }
+// How this phone's speaker sounds in its own mic is remembered between visits.
+let echo, last = null, cutOff = '', deviceTalking = false;
+function savedEcho() { try { return JSON.parse(store.get('speaker')); } catch { return null; } }
 function learned() {
-  if (seen.length < 20) return;
-  const high = seen.sort((a, b) => a - b)[Math.floor(seen.length * 0.97)];
-  echo = echo ? (echo + high) / 2 : Math.max(high, 1e-4);
-  store.set('echo', echo);
+  echo.extra = Math.max(0, echo.extra - 1);
+  const s = echo.save();
+  if (s) store.set('speaker', JSON.stringify(s));
 }
 const words = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9 ]/g, '').split(' ').filter(Boolean);
-function heardItself(transcript) {
-  if (!last) return false;
-  const own = new Set(words(last.text)), got = words(transcript);
-  return got.length > 0 && got.filter(w => own.has(w)).length / got.length > 0.7;
+// Nothing in it but what was already said, by the person or by the app?
+function nothingNew(heard) {
+  const known = new Set(words(`${last.text} ${last.heard}`));
+  return words(heard).every(w => known.has(w));
 }
 
 function dropAhead() { ahead?.drop(); ahead = null; }
@@ -177,6 +174,7 @@ const handlers = {
   start(continued) {
     warm(key);
     continuing = continued;
+    cutOff = continued && last ? last.text : '';
     if (continued && current) {
       // Still talking: go quiet, and wait for them to finish.
       const { ctrl, list } = current;
@@ -220,17 +218,18 @@ async function turn(list) {
   show('thinking');
   let status, hint, failure;
   try {
-    // Cut in on by its own voice? Then be less sensitive and say it all again.
+    // Was that a false alarm, with nobody saying anything more? Then be more careful
+    // for a while, and say it all again.
     if (continued && last) {
       const data = await list.at(-1).result.catch(() => null);
       if (signal.aborted) return;
-      if (data && data.language === last.to && heardItself(data.heard)) {
-        echo *= 1.7; replaying = true;
-        list.pop().drop();
-        if (!list.length) list.push(...last.list);
+      if (last.list.every(s => s.data) && nothingNew(data?.heard || '')) {
+        echo.extra = Math.min(9, echo.extra + 3);
+        list.filter(s => !last.list.includes(s)).forEach(s => s.drop());
+        list.splice(0, list.length, ...last.list);
       }
     }
-    seen = []; last = null;
+    last = null;
     clearWords();
     // The words appear at the moment the voice starts.
     const heard = [], waiting = [];
@@ -242,7 +241,7 @@ async function turn(list) {
       try { data = await list[i].result; } catch (e) { failure = e; }
       if (signal.aborted || !data) return null;
       heard.push(data);
-      last = { to: data.to, text: heard.map(d => d.text).join(' '), list };
+      last = { to: data.to, text: heard.map(d => d.text).join(' '), heard: heard.map(d => d.heard).join(' '), list: [...list] };
       waiting.push(data);
       if (begun) reveal();
       return list[i];
@@ -259,7 +258,6 @@ async function turn(list) {
     status = e.status === 429 ? 'Google’s usage limit was reached' : navigator.onLine ? 'Translation failed' : 'No internet connection';
     hint = e.status === 429 ? 'Wait a minute, then speak again.' : 'Please say it again.';
   }
-  replaying = false;
   if (current !== mine) return;
   current = null;
   listen(status, hint);
@@ -283,7 +281,7 @@ async function say(next, signal, onstart) {
   let heard = true; // the phone's own voice, only until the real one has downloaded
   for (let i = 0, seg; !signal.aborted && (seg = await next(i)) !== undefined; i++) {
     if (seg) onstart();
-    if (seg) heard = await sayOnDevice(seg.data.text, seg.data.to, signal);
+    if (seg) { deviceTalking = true; heard = await sayOnDevice(seg.data.text, seg.data.to, signal); deviceTalking = false; }
   }
   return heard;
 }

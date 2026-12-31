@@ -3,7 +3,7 @@ export const SILENCE_MS = 600;    // quiet needed before the translation is spok
 export const HEADSTART_MS = 300;  // quiet after which translation starts in the background
 export const LONG_SILENCE_MS = 900; // the same, once someone has talked for a while: they pause longer
 const LONG_TURN_MS = 8000;
-const START_MS = 60, BUTT_IN_MS = 160, MIN_VOICED_MS = 250, PREROLL_MS = 400, MAX_MS = 120000, FLOOR_MS = 4000;
+const START_MS = 60, BUTT_IN_MS = 100, MIN_VOICED_MS = 250, PREROLL_MS = 400, HELD_PREROLL_MS = 1000, MAX_MS = 120000, FLOOR_MS = 4000;
 
 export class Detector {
   // Long speech is handled in stretches: on.keep(quietMs) is asked, whenever talking picks
@@ -32,8 +32,9 @@ export class Detector {
     return this.levels.length < max ? 0.002 : Math.min(...this.levels);
   }
 
-  // guard: level that counts as talking while the app itself is making sound
-  push(frame, guard = 0) {
+  // person: while the app itself is making sound, how loud a person is in this
+  // block (see echo.js); undefined otherwise
+  push(frame, person) {
     const ms = frame.length / this.rate * 1000;
     let sum = 0;
     for (const s of frame) sum += s * s;
@@ -41,19 +42,22 @@ export class Detector {
     const floor = this.floor(rms, ms);
     // Follow the main speaker: once their level is known, people talking further
     // away don't count as them carrying on.
-    const loud = rms > (this.talking ? Math.max(0.003, floor * 2, this.voice * 0.14)
-      : Math.max(0.005, floor * 3, guard, this.held ? this.voice * 0.3 : 0));
-    if (this.talking && loud) this.voice += (rms - this.voice) * (rms > this.voice ? 0.2 : 0.01);
+    const own = person !== undefined;
+    const loud = own ? person > Math.max(0.002, this.voice * 0.1)
+      : rms > (this.talking ? Math.max(0.003, floor * 2, this.voice * 0.14)
+        : Math.max(0.005, floor * 3, this.held ? this.voice * 0.2 : 0));
+    if (this.talking && loud && !own) this.voice += (rms - this.voice) * (rms > this.voice ? 0.2 : 0.01);
 
     this.frames.push(frame);
-    this.loudMs = loud ? this.loudMs + ms : 0;
+    // Someone carrying on is heard in snatches, between words and over the voice.
+    this.loudMs = loud ? this.loudMs + ms : !this.talking && (own || this.held) ? Math.max(0, this.loudMs - ms / 2) : 0;
 
     if (!this.talking) {
-      if (this.frames.length * ms > PREROLL_MS) this.frames.shift();
-      if (this.loudMs >= (this.held ? BUTT_IN_MS : START_MS)) {
+      while (this.frames.length * ms > (this.held ? HELD_PREROLL_MS : PREROLL_MS)) this.frames.shift();
+      if (this.loudMs >= (this.held || own ? BUTT_IN_MS : START_MS)) {
         const continued = !!this.held;
         this.talking = true; this.quietMs = 0;
-        if (!continued) this.voice = rms;
+        if (!continued && !own) this.voice = rms;
         this.voicedMs = continued ? MIN_VOICED_MS : this.loudMs;
         this.on.start(continued);
         if (continued && !this.on.keep(SILENCE_MS)) this.frames = [...this.held, ...this.frames];
