@@ -1,0 +1,34 @@
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+body{--bg:#ffc93c;--ink:#1d1606;color-scheme:light;background:var(--bg);color:var(--ink);
+  font:18px/1.45 ui-rounded,"SF Pro Rounded",system-ui,sans-serif;
+  min-height:100dvh;-webkit-tap-highlight-color:transparent}
+/* Colour shows who the app is speaking to: red = Spanish, blue = English */
+body[data-state=speaking][data-to=es]{--bg:#c8321a;--ink:#fff}
+body[data-state=speaking][data-to=en]{--bg:#1746b8;--ink:#fff}
+body[data-state=stopped]{--bg:#e6e1d6}
+#app{height:100dvh;display:flex;flex-direction:column;align-items:center;gap:20px;text-align:center;
+  padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);
+  user-select:none;-webkit-user-select:none;cursor:pointer}
+#status{font-size:20px;font-weight:600}
+#words{flex:1;min-height:0;width:100%;max-width:760px;overflow-y:auto;display:flex;flex-direction:column}
+#words::before,#words::after{content:"";flex:1}
+#translation{font-size:clamp(32px,9vw,60px);line-height:1.12;font-weight:700;overflow-wrap:anywhere}
+#heard{margin-top:16px;font-size:18px}
+#orb{width:132px;height:132px;flex:none;display:grid;place-items:center}
+#orb i{width:76px;height:76px;border-radius:50%;background:var(--ink);transform:scale(var(--level,1));transition:transform .08s linear}
+[data-state=thinking] #orb i,[data-state=starting] #orb i{animation:pulse .7s ease-in-out infinite alternate}
+[data-state=stopped] #orb i{background:none;border:6px solid var(--ink)}
+@keyframes pulse{from{transform:scale(.55)}to{transform:scale(.85)}}
+#hint{font-size:16px;min-height:1.45em}
+#keybtn{position:fixed;top:calc(env(safe-area-inset-top) + 12px);right:12px;min-width:48px;min-height:44px;
+  border:0;background:none;color:var(--ink);font:inherit;font-size:15px;opacity:.75}
+#setup{min-height:100dvh;max-width:480px;margin:auto;display:flex;flex-direction:column;justify-content:center;gap:16px;padding:32px 24px}
+#setup h1{font-size:36px;line-height:1.1}
+#setup a{color:inherit;font-weight:700}
+#setup label{font-weight:600}
+#setup input{font:inherit;padding:14px;border:2px solid var(--ink);border-radius:12px;background:#fff;color:#1d1606;width:100%}
+#setup button{font:inherit;font-weight:700;padding:16px;border:0;border-radius:12px;background:var(--ink);color:#fff}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+@media(max-height:480px){#orb{width:64px;height:64px}#orb i{width:40px;height:40px}}
+@media(prefers-reduced-motion:reduce){#orb i{animation:none!important}}

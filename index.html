@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Habla</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Speak English, hear Spanish. Speak Spanish, hear English.">
+<meta name="theme-color" content="#ffc93c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Habla">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-state="starting">
+<main id="app">
+  <p id="status" role="status">Starting…</p>
+  <div id="words" aria-live="polite">
+    <p id="translation"></p>
+    <p id="heard"></p>
+  </div>
+  <div id="orb" aria-hidden="true"><i></i></div>
+  <p id="hint"></p>
+</main>
+<button id="keybtn" type="button">Key</button>
+
+<form id="setup" hidden>
+  <h1>One-time setup</h1>
+  <p>This app uses Google Gemini to understand and translate speech. It needs a free key, which stays on this phone.</p>
+  <p><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key from Google</a>, copy it, then paste it here.</p>
+  <label for="key">Gemini key</label>
+  <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <p id="keyerr" role="alert"></p>
+  <button type="submit">Start</button>
+</form>
+<script type="module" src="app.js"></script>
+</body>
+</html>
